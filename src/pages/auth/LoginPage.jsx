@@ -1,9 +1,11 @@
 import { useState } from 'react';
-import { Link, Navigate, useNavigate } from 'react-router-dom';
+import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { AsyncButton, ErrorAlert, Field, SimulatedBadge, useCommand } from '../../components/ui';
 import { DEMO_PASSWORD } from '../../data/seed';
 import { ROLE_HOME } from '../../domain/roles';
 import * as api from '../../store/api';
+import { backendEnabled } from '../../store/mode';
+import { confirmEmail, requestRecovery, resetPassword } from '../../store/backend-api';
 import { useAppState, useCurrentUser } from '../../store/store';
 
 const DEMO_ACCOUNTS = [
@@ -16,6 +18,43 @@ const DEMO_ACCOUNTS = [
   ['u-admin', 'Admin'],
 ];
 
+/** Use the existing sign-in card and form controls for account mail links. */
+function AccountAction({ action, token, email }) {
+  const navigate = useNavigate();
+  const [value, setValue] = useState(email);
+  const [message, setMessage] = useState(null);
+  const command = action === 'verify' ? confirmEmail : action === 'recover' ? resetPassword : requestRecovery;
+  const { run, pending, error } = useCommand(command, { delay: 0 });
+  const title = action === 'verify' ? 'Verify email' : action === 'recover' ? 'Reset password' : 'Recover account';
+  const submit = async (event) => {
+    event.preventDefault();
+    const result = await (token ? run(token, value) : run(value));
+    if (!result.ok) return;
+    if (token) navigate('/login', { replace: true });
+    else setMessage('If an account matches, a recovery link will be sent.');
+  };
+  return (
+    <div className="row justify-content-center">
+      <div className="col-md-6 col-lg-5">
+        <div className="card p-4">
+          <h1 className="h3">{title}</h1>
+          <form onSubmit={submit}>
+            {action !== 'verify' && (
+              <Field label={token ? 'New password' : 'Email'}>
+                <input required type={token ? 'password' : 'email'} value={value} onChange={(event) => setValue(event.target.value)} />
+              </Field>
+            )}
+            {error && <ErrorAlert>{error}</ErrorAlert>}
+            {message && <p role="status">{message}</p>}
+            <AsyncButton type="submit" pending={pending} className="w-100">{title}</AsyncButton>
+          </form>
+          <p className="small text-center mt-3 mb-0"><Link to="/login">Back to sign in</Link></p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function LoginPage() {
   const { users, session } = useAppState();
   const user = useCurrentUser();
@@ -23,8 +62,14 @@ export default function LoginPage() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [errors, setErrors] = useState({});
+  const [params] = useSearchParams();
+  const accountAction = params.get('accountAction');
+  const token = params.get('token');
   const { run, pending, error } = useCommand(api.login);
 
+  if (backendEnabled && ((token && ['verify', 'recover'].includes(accountAction)) || accountAction === 'request')) {
+    return <AccountAction key={accountAction} action={accountAction} token={token} email={email} />;
+  }
   if (user) return <Navigate to={ROLE_HOME[session.activeRole] ?? '/'} replace />;
 
   const submit = async (event) => {
@@ -60,9 +105,10 @@ export default function LoginPage() {
           </form>
           <p className="small text-center mt-3 mb-1">New here? <Link to="/register">Create an account</Link></p>
           <p className="small text-center mb-0">Current student? <Link to="/courier/register">Register as a courier</Link></p>
+          {backendEnabled && <p className="small text-center mt-2 mb-0"><Link to="/login?accountAction=request">Forgot password?</Link></p>}
         </div>
       </div>
-      <div className="col-md-6 col-lg-5">
+      {!backendEnabled && <div className="col-md-6 col-lg-5">
         <div className="card p-4">
           <div className="d-flex justify-content-between align-items-center mb-2">
             <h2 className="h5 mb-0">Demo accounts</h2>
@@ -81,7 +127,7 @@ export default function LoginPage() {
             })}
           </div>
         </div>
-      </div>
+      </div>}
     </div>
   );
 }

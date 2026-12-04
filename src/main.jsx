@@ -5,11 +5,21 @@ import '@fontsource-variable/plus-jakarta-sans';
 import 'bootstrap/dist/css/bootstrap.min.css';
 import './styles/theme.css';
 import App from './App';
+import { backendEnabled } from './store/mode';
+import { refreshWorkspace } from './store/backend-api';
 
-createRoot(document.getElementById('root')).render(
+const root = createRoot(document.getElementById('root'));
+const render = () => root.render(
   <StrictMode>
     <HashRouter>
       <App />
     </HashRouter>
   </StrictMode>,
 );
+
+if (backendEnabled) {
+  refreshWorkspace().then(render);
+  setInterval(refreshWorkspace, 5000);
+} else {
+  render();
+}

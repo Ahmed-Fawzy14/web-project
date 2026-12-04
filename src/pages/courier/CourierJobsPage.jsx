@@ -27,7 +27,7 @@ export default function CourierJobsPage() {
       <PageHeader title="Orders available for pickup" subtitle="Accept the offered fee or send a counteroffer." />
       <div className="row g-3 mb-4">
         <div className="col-6 col-md-4"><Stat label="Wallet balance" value={money(walletBalance(transactions, user.id))} /></div>
-        <div className="col-6 col-md-4"><Stat label="Completed deliveries" value={user.courierStats.completed} /></div>
+        <div className="col-6 col-md-4"><Stat label="Completed deliveries" value={user.courierStats?.completed ?? 0} /></div>
       </div>
 
       {active && (

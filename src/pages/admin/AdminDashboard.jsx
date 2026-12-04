@@ -4,12 +4,15 @@ import { AsyncButton, EmptyState, ErrorAlert, Field, PageHeader, RadioCards, Sim
 import { formatDateTime, money, orderNumber, timeAgo } from '../../domain/format';
 import { summarizeLines } from '../../domain/orders';
 import * as api from '../../store/api';
+import { applicationDocument } from '../../store/backend-api';
+import { backendEnabled } from '../../store/mode';
 import { useAppState } from '../../store/store';
 
 function ApplicationCard({ applicant, kind, now }) {
   const [reason, setReason] = useState('');
   const [reasonError, setReasonError] = useState(null);
   const { run, pending, error } = useCommand(api.reviewApplication);
+  const applicationId = applicant.verification.applicationIds?.[kind];
 
   const reject = async () => {
     if (!reason.trim()) {
@@ -17,7 +20,7 @@ function ApplicationCard({ applicant, kind, now }) {
       return;
     }
     setReasonError(null);
-    await run(applicant.id, kind, 'rejected', reason);
+    await run(applicant.id, kind, 'rejected', reason, applicationId);
   };
 
   return (
@@ -31,7 +34,10 @@ function ApplicationCard({ applicant, kind, now }) {
           <StatusBadge tone={kind === 'courier' ? 'primary' : 'secondary'}>{kind === 'courier' ? 'Courier' : 'Customer'}</StatusBadge>
         </div>
         <p className="small mb-2">
-          Affiliation: <span className="text-capitalize">{applicant.affiliation}</span> · ID file: <strong>{applicant.verification.idFileName}</strong>
+          Affiliation: <span className="text-capitalize">{applicant.affiliation}</span> · ID file:{' '}
+          {backendEnabled && applicant.verification.documents?.[kind]
+            ? <a href={applicationDocument(applicant.id, kind, applicationId)}>{applicant.verification.idFileName}</a>
+            : <strong>{applicant.verification.idFileName}</strong>}
           {applicant.appliedAt && ` · ${timeAgo(applicant.appliedAt, now)}`}
         </p>
         <Field label="Reason if rejecting" error={reasonError}>
@@ -40,7 +46,7 @@ function ApplicationCard({ applicant, kind, now }) {
         {error && <div className="mb-2"><ErrorAlert>{error}</ErrorAlert></div>}
         <div className="d-flex gap-2">
           <AsyncButton variant="outline-danger" pending={pending} onClick={reject}>Reject</AsyncButton>
-          <AsyncButton pending={pending} onClick={() => run(applicant.id, kind, 'approved')}>Approve</AsyncButton>
+          <AsyncButton pending={pending} onClick={() => run(applicant.id, kind, 'approved', undefined, applicationId)}>Approve</AsyncButton>
         </div>
       </div>
     </article>
@@ -146,7 +152,7 @@ export default function AdminDashboard() {
   const [tab, setTab] = useState('ids');
   return (
     <>
-      <PageHeader title="Admin dashboard" subtitle="Review IDs and resolve escalated support cases." actions={<SimulatedBadge>Simulated verification</SimulatedBadge>} />
+      <PageHeader title="Admin dashboard" subtitle="Review IDs and resolve escalated support cases." actions={!backendEnabled && <SimulatedBadge>Simulated verification</SimulatedBadge>} />
       <ul className="nav nav-tabs mb-4" role="tablist">
         {TABS.map(([id, label]) => (
           <li className="nav-item" role="presentation" key={id}>

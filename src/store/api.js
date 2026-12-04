@@ -1,4 +1,6 @@
 import { produce } from 'immer';
+import { backendCommands } from './backend-api';
+import { backendEnabled } from './mode';
 import { getBuilding, MINIMUM_DELIVERY_FEE, suggestDeliveryFee, walkingMinutes } from '../data/campus';
 import { DEMO_PASSWORD } from '../data/seed';
 import { money, orderNumber } from '../domain/format';
@@ -30,7 +32,12 @@ const fail = (message) => {
   throw new ApiError(message);
 };
 
-function command(fn) {
+const browserCommands = new Set(['setActiveRole', 'addToCart', 'setCartQuantity', 'orderAgain']);
+
+function command(name, fn) {
+  if (backendEnabled && !browserCommands.has(name)) {
+    return backendCommands[name] ?? (() => ({ ok: false, error: 'This action is unavailable in the current backend release.' }));
+  }
   return (...args) => {
     let result;
     try {
@@ -171,7 +178,7 @@ function placePaidOrder(d, { outletId, rawLines, method, wantsDelivery }) {
 
 /* Accounts */
 
-export const login = command((d, email, password) => {
+export const login = command('login', (d, email, password) => {
   const user = d.users.find((u) => u.email.toLowerCase() === email.trim().toLowerCase());
   const valid = user && (user.demo ? password === DEMO_PASSWORD : password.length >= 8);
   if (!valid) fail('That email or password is not correct.');
@@ -179,30 +186,30 @@ export const login = command((d, email, password) => {
   return { user: { id: user.id, activeRole: user.roles[0] } };
 });
 
-export const logout = command((d) => {
+export const logout = command('logout', (d) => {
   d.session = { userId: null, activeRole: null };
   d.cart = { outletId: null, lines: [] };
 });
 
 const DEMO_ROLE_ACCOUNTS = { customer: 'u-salma', courier: 'u-karim', restaurant: 'u-lina', admin: 'u-admin' };
 
-export const switchDemoRole = command((d, role) => {
+export const switchDemoRole = command('switchDemoRole', (d, role) => {
   d.session = { userId: DEMO_ROLE_ACCOUNTS[role], activeRole: role };
 });
 
-export const signInAsDemoUser = command((d, userId) => {
+export const signInAsDemoUser = command('signInAsDemoUser', (d, userId) => {
   const user = getUser(d, userId) ?? fail('That demo account does not exist.');
   d.session = { userId, activeRole: user.roles.includes('courier') ? 'courier' : user.roles[0] };
   return { activeRole: d.session.activeRole };
 });
 
-export const setActiveRole = command((d, role) => {
+export const setActiveRole = command('setActiveRole', (d, role) => {
   const user = currentUser(d);
   if (!user.roles.includes(role)) fail('Your account does not have that role.');
   d.session.activeRole = role;
 });
 
-export const register = command((d, values, { courier = false } = {}) => {
+export const register = command('register', (d, values, { courier = false } = {}) => {
   const email = values.email.trim().toLowerCase();
   if (d.users.some((u) => u.email.toLowerCase() === email)) fail('An account with this email already exists. Sign in instead.');
   if (courier && values.affiliation !== 'student') fail('Only current AUC students can register as couriers.');
@@ -228,7 +235,7 @@ export const register = command((d, values, { courier = false } = {}) => {
   d.session = { userId: id, activeRole: 'customer' };
 });
 
-export const applyAsCourier = command((d, { idFile, studentConfirmed }) => {
+export const applyAsCourier = command('applyAsCourier', (d, { idFile, studentConfirmed }) => {
   const user = currentUser(d);
   if (user.affiliation !== 'student' || !studentConfirmed) fail('Only verified current AUC students can register as couriers.');
   if (user.verification.courier === 'approved') fail('You are already a verified courier.');
@@ -239,7 +246,7 @@ export const applyAsCourier = command((d, { idFile, studentConfirmed }) => {
   user.courierStats ??= { completed: 0, completionRate: 100, cancellations: 0, missedPickups: 0, rating: null };
 });
 
-export const resubmitId = command((d, idFile) => {
+export const resubmitId = command('resubmitId', (d, idFile) => {
   const user = currentUser(d);
   user.verification.customer = 'pending';
   user.verification.idFileName = idFile.name;
@@ -247,7 +254,7 @@ export const resubmitId = command((d, idFile) => {
   user.appliedAt = Date.now();
 });
 
-export const updateProfile = command((d, { name, phone }) => {
+export const updateProfile = command('updateProfile', (d, { name, phone }) => {
   const user = currentUser(d);
   user.name = name.trim();
   user.phone = phone.replace(/[\s-]/g, '');
@@ -255,7 +262,7 @@ export const updateProfile = command((d, { name, phone }) => {
 
 /* Cart */
 
-export const addToCart = command((d, outletId, line) => {
+export const addToCart = command('addToCart', (d, outletId, line) => {
   const outlet = getOutlet(d, outletId);
   if (!outlet?.open) fail(`${outlet?.name ?? 'This outlet'} is closed right now.`);
   const resolved = resolveLine(outlet, line);
@@ -269,7 +276,7 @@ export const addToCart = command((d, outletId, line) => {
   else d.cart.lines.push({ itemId: line.itemId, qty: line.qty, choices: line.choices });
 });
 
-export const setCartQuantity = command((d, key, qty) => {
+export const setCartQuantity = command('setCartQuantity', (d, key, qty) => {
   if (qty > MAX_QUANTITY) fail(`You can order up to ${MAX_QUANTITY} of each item.`);
   d.cart.lines = d.cart.lines
     .map((l) => (lineKey(l) === key ? { ...l, qty } : l))
@@ -277,7 +284,7 @@ export const setCartQuantity = command((d, key, qty) => {
   if (d.cart.lines.length === 0) d.cart.outletId = null;
 });
 
-export const orderAgain = command((d, orderId) => {
+export const orderAgain = command('orderAgain', (d, orderId) => {
   const order = ownOrder(d, orderId, currentUser(d));
   const outlet = getOutlet(d, order.outletId);
   const lines = order.lines
@@ -289,7 +296,7 @@ export const orderAgain = command((d, orderId) => {
 
 /* Food orders */
 
-export const placeOrder = command((d, { method, wantsDelivery }) => {
+export const placeOrder = command('placeOrder', (d, { method, wantsDelivery }) => {
   if (d.cart.lines.length === 0) fail('Your cart is empty.');
   const orderId = placePaidOrder(d, { outletId: d.cart.outletId, rawLines: d.cart.lines, method, wantsDelivery });
   d.cart = { outletId: null, lines: [] };
@@ -297,11 +304,11 @@ export const placeOrder = command((d, { method, wantsDelivery }) => {
 });
 
 /** The assistant uses the same rules, payment and queue path as the normal checkout. */
-export const placeAssistantOrder = command((d, draft, method) => ({
+export const placeAssistantOrder = command('placeAssistantOrder', (d, draft, method) => ({
   orderId: placePaidOrder(d, { outletId: draft.outletId, rawLines: draft.lines, method, wantsDelivery: false }),
 }));
 
-export const editOrder = command((d, orderId, rawLines, { method, refundDestination }) => {
+export const editOrder = command('editOrder', (d, orderId, rawLines, { method, refundDestination }) => {
   const user = requireRole(d, 'customer');
   const order = ownOrder(d, orderId, user);
   const lock = editLock(order, d.orders);
@@ -319,7 +326,7 @@ export const editOrder = command((d, orderId, rawLines, { method, refundDestinat
   return { difference };
 });
 
-export const cancelOrder = command((d, orderId, destination) => {
+export const cancelOrder = command('cancelOrder', (d, orderId, destination) => {
   const user = requireRole(d, 'customer');
   const order = ownOrder(d, orderId, user);
   const lock = editLock(order, d.orders);
@@ -335,7 +342,7 @@ export const cancelOrder = command((d, orderId, destination) => {
 
 /* Delivery requests */
 
-export const postDelivery = command((d, orderId, address, fee) => {
+export const postDelivery = command('postDelivery', (d, orderId, address, fee) => {
   const user = requireRole(d, 'customer');
   const order = ownOrder(d, orderId, user);
   if ([ORDER_STATUS.CANCELLED, ORDER_STATUS.COLLECTED].includes(order.status)) fail('This order can no longer be delivered.');
@@ -365,7 +372,7 @@ export const postDelivery = command((d, orderId, address, fee) => {
   };
 });
 
-export const raiseDeliveryFee = command((d, orderId, fee) => {
+export const raiseDeliveryFee = command('raiseDeliveryFee', (d, orderId, fee) => {
   const order = ownOrder(d, orderId, requireRole(d, 'customer'));
   if (order.delivery?.status !== DELIVERY_STATUS.OPEN) fail('The fee can only change before a courier is assigned.');
   const amount = Number(fee);
@@ -373,7 +380,7 @@ export const raiseDeliveryFee = command((d, orderId, fee) => {
   order.delivery.fee = amount;
 });
 
-export const collectMyself = command((d, orderId) => {
+export const collectMyself = command('collectMyself', (d, orderId) => {
   const order = ownOrder(d, orderId, requireRole(d, 'customer'));
   const { delivery } = order;
   if (![DELIVERY_STATUS.OPEN, DELIVERY_STATUS.COURIER_CANCELLED].includes(delivery?.status)) fail('This delivery can no longer be switched to pickup.');
@@ -418,7 +425,7 @@ function openJob(d, orderId) {
   return order;
 }
 
-export const acceptJob = command((d, orderId) => {
+export const acceptJob = command('acceptJob', (d, orderId) => {
   const courier = requireRole(d, 'courier');
   const order = openJob(d, orderId);
   if (order.customerId === courier.id) fail('You cannot deliver your own order.');
@@ -432,7 +439,7 @@ export const acceptJob = command((d, orderId) => {
   return {};
 });
 
-export const submitCounteroffer = command((d, orderId, amount) => {
+export const submitCounteroffer = command('submitCounteroffer', (d, orderId, amount) => {
   const courier = requireRole(d, 'courier');
   const order = openJob(d, orderId);
   if (order.customerId === courier.id) fail('You cannot deliver your own order.');
@@ -449,7 +456,7 @@ export const submitCounteroffer = command((d, orderId, amount) => {
   notify(d, order.customerId, `${courier.name} offered ${money(value)} for order ${orderNumber(orderId)}.`, `/orders/${orderId}/delivery`);
 });
 
-export const acceptBid = command((d, orderId, bidId) => {
+export const acceptBid = command('acceptBid', (d, orderId, bidId) => {
   const order = ownOrder(d, orderId, requireRole(d, 'customer'));
   if (order.delivery?.status !== DELIVERY_STATUS.OPEN) fail('This delivery already has a courier.');
   const bid = order.delivery.bids.find((b) => b.id === bidId && b.state === 'pending') ?? fail('That offer is no longer available.');
@@ -457,14 +464,14 @@ export const acceptBid = command((d, orderId, bidId) => {
   assignCourier(d, order, bid.courierId, bid.amount);
 });
 
-export const declineBid = command((d, orderId, bidId) => {
+export const declineBid = command('declineBid', (d, orderId, bidId) => {
   const order = ownOrder(d, orderId, requireRole(d, 'customer'));
   const bid = order.delivery?.bids.find((b) => b.id === bidId && b.state === 'pending') ?? fail('That offer is no longer available.');
   bid.state = 'declined';
   notify(d, bid.courierId, `Your offer on order ${orderNumber(orderId)} was declined.`, '/courier');
 });
 
-export const payDeliveryFee = command((d, orderId, method) => {
+export const payDeliveryFee = command('payDeliveryFee', (d, orderId, method) => {
   const user = requireRole(d, 'customer');
   const order = ownOrder(d, orderId, user);
   const { delivery } = order;
@@ -502,7 +509,7 @@ function voidCourierTokens(d, delivery) {
   delete d.handoffs[delivery.deliveryToken];
 }
 
-export const customerCancelDelivery = command((d, orderId, { scope, method, destination }) => {
+export const customerCancelDelivery = command('customerCancelDelivery', (d, orderId, { scope, method, destination }) => {
   const user = requireRole(d, 'customer');
   const order = ownOrder(d, orderId, user);
   const { delivery } = order;
@@ -530,7 +537,7 @@ export const customerCancelDelivery = command((d, orderId, { scope, method, dest
   }
 });
 
-export const courierCancelJob = command((d, orderId) => {
+export const courierCancelJob = command('courierCancelJob', (d, orderId) => {
   const courier = requireRole(d, 'courier');
   const order = d.orders.find((o) => o.id === orderId);
   const delivery = order?.delivery;
@@ -543,7 +550,7 @@ export const courierCancelJob = command((d, orderId) => {
   notify(d, order.customerId, `Your courier cancelled order ${orderNumber(orderId)}. Choose what happens next.`, `/orders/${orderId}/delivery`);
 });
 
-export const reopenDelivery = command((d, orderId) => {
+export const reopenDelivery = command('reopenDelivery', (d, orderId) => {
   const order = ownOrder(d, orderId, requireRole(d, 'customer'));
   if (order.delivery?.status !== DELIVERY_STATUS.COURIER_CANCELLED) fail('This delivery cannot be reopened.');
   order.delivery.status = DELIVERY_STATUS.OPEN;
@@ -551,7 +558,7 @@ export const reopenDelivery = command((d, orderId) => {
   order.delivery.postedAt = Date.now();
 });
 
-export const rateCourier = command((d, orderId, rating) => {
+export const rateCourier = command('rateCourier', (d, orderId, rating) => {
   const order = ownOrder(d, orderId, requireRole(d, 'customer'));
   const { delivery } = order;
   if (delivery?.status !== DELIVERY_STATUS.DELIVERED) fail('You can rate a courier after delivery.');
@@ -564,7 +571,7 @@ export const rateCourier = command((d, orderId, rating) => {
 
 /* QR handoffs */
 
-export const scanAtOutlet = command((d, rawToken) => {
+export const scanAtOutlet = command('scanAtOutlet', (d, rawToken) => {
   const staff = requireRole(d, 'restaurant');
   const token = rawToken.trim().toUpperCase();
   const handoff = d.handoffs[token] ?? fail('This code is not valid.');
@@ -599,7 +606,7 @@ export const scanAtOutlet = command((d, rawToken) => {
   return { message: `Order ${orderNumber(order.id)} handed to ${getUser(d, delivery.courierId).name}.` };
 });
 
-export const scanDeliveryCode = command((d, orderId, rawToken) => {
+export const scanDeliveryCode = command('scanDeliveryCode', (d, orderId, rawToken) => {
   const courier = requireRole(d, 'courier');
   const token = rawToken.trim().toUpperCase();
   const handoff = d.handoffs[token] ?? fail('This code is not valid.');
@@ -620,7 +627,7 @@ export const scanDeliveryCode = command((d, orderId, rawToken) => {
 
 /* Restaurant */
 
-export const markOrderReady = command((d, orderId) => {
+export const markOrderReady = command('markOrderReady', (d, orderId) => {
   const staff = requireRole(d, 'restaurant');
   const order = staffOrder(d, orderId, staff);
   if (order.status !== ORDER_STATUS.PREPARING) fail('Only the order being prepared can be marked Ready.');
@@ -631,21 +638,21 @@ export const markOrderReady = command((d, orderId) => {
   if (hasAssignedCourier(order)) notify(d, order.delivery.courierId, `Order ${orderNumber(orderId)} is ready for pickup.`, `/courier/jobs/${orderId}`);
 });
 
-export const addWalkIn = command((d, rawLines) => {
+export const addWalkIn = command('addWalkIn', (d, rawLines) => {
   const staff = requireRole(d, 'restaurant');
   const outlet = getOutlet(d, staff.outletId);
   const lines = validateDraftLines(outlet, rawLines);
   return { orderId: enqueue(d, { outlet, lines, source: 'walk_in', customer: null, payment: null, wantsDelivery: false }) };
 });
 
-export const collectWalkIn = command((d, orderId) => {
+export const collectWalkIn = command('collectWalkIn', (d, orderId) => {
   const order = staffOrder(d, orderId, requireRole(d, 'restaurant'));
   if (order.source !== 'walk_in' || order.status !== ORDER_STATUS.READY) fail('This order cannot be marked collected.');
   order.status = ORDER_STATUS.COLLECTED;
   order.collectedAt = Date.now();
 });
 
-export const saveMenuItem = command((d, itemId, values) => {
+export const saveMenuItem = command('saveMenuItem', (d, itemId, values) => {
   const staff = requireRole(d, 'restaurant');
   const outlet = getOutlet(d, staff.outletId);
   const fields = {
@@ -664,14 +671,14 @@ export const saveMenuItem = command((d, itemId, values) => {
   }
 });
 
-export const setItemAvailability = command((d, itemId, available) => {
+export const setItemAvailability = command('setItemAvailability', (d, itemId, available) => {
   const outlet = getOutlet(d, requireRole(d, 'restaurant').outletId);
   (outlet.menu.find((i) => i.id === itemId) ?? fail('That item no longer exists.')).available = available;
 });
 
 /* Wallet */
 
-export const requestWithdrawal = command((d, amount) => {
+export const requestWithdrawal = command('requestWithdrawal', (d, amount) => {
   const courier = requireRole(d, 'courier');
   const value = Number(amount);
   if (!(value > 0)) fail('Enter an amount above zero.');
@@ -683,7 +690,7 @@ export const requestWithdrawal = command((d, amount) => {
 
 /* Support and admin */
 
-export const escalateToHuman = command((d, { reason, transcript, orderId }) => {
+export const escalateToHuman = command('escalateToHuman', (d, { reason, transcript, orderId }) => {
   const user = currentUser(d);
   const id = nextId(d, 'case');
   d.supportCases.unshift({ id, userId: user.id, userName: user.name, orderId: orderId ?? null, reason, status: 'open', createdAt: Date.now(), transcript, resolution: null });
@@ -691,7 +698,7 @@ export const escalateToHuman = command((d, { reason, transcript, orderId }) => {
   return { caseId: id };
 });
 
-export const reviewApplication = command((d, userId, kind, decision, reason) => {
+export const reviewApplication = command('reviewApplication', (d, userId, kind, decision, reason) => {
   requireRole(d, 'admin');
   const user = getUser(d, userId) ?? fail('That application no longer exists.');
   if (user.verification[kind] !== 'pending') fail('This application has already been reviewed.');
@@ -704,7 +711,7 @@ export const reviewApplication = command((d, userId, kind, decision, reason) => 
     : `Your ${kind} application was not approved: ${reason.trim()}`);
 });
 
-export const resolveSupportCase = command((d, caseId, { outcome, note, refundAmount }) => {
+export const resolveSupportCase = command('resolveSupportCase', (d, caseId, { outcome, note, refundAmount }) => {
   const admin = requireRole(d, 'admin');
   const supportCase = d.supportCases.find((c) => c.id === caseId) ?? fail('That case no longer exists.');
   if (supportCase.status !== 'open') fail('This case is already resolved.');
@@ -721,17 +728,18 @@ export const resolveSupportCase = command((d, caseId, { outcome, note, refundAmo
 
 /* Notifications and demo controls */
 
-export const markNotificationsRead = command((d) => {
+export const markNotificationsRead = command('markNotificationsRead', (d) => {
   d.notifications.forEach((n) => {
     if (n.userId === d.session.userId) n.read = true;
   });
 });
 
-export const setDemoControl = command((d, key, value) => {
+export const setDemoControl = command('setDemoControl', (d, key, value) => {
   d.demo[key] = value;
 });
 
 export const resetDemo = () => {
+  if (backendEnabled) return { ok: false, error: 'The backend is managed separately from the demo.' };
   resetDemoState();
   return { ok: true };
 };
