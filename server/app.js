@@ -1,0 +1,60 @@
+/** Compose the Milestone 2 Express API and its deployment boundaries. */
+import express from 'express';
+import { rateLimit } from 'express-rate-limit';
+import { ApiError, errorResponse, requestLog, transaction } from './platform.js';
+
+/** Permit the intended browser origin and reject untrusted origin writes. */
+function browserOrigin(origin) {
+  return (req, res, next) => {
+    const source = req.get('Origin');
+    const unsafe = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+    res.vary('Origin');
+    if (source && source !== origin && (req.method === 'OPTIONS' || !['GET', 'HEAD'].includes(req.method))) {
+      throw new ApiError(403, 'ORIGIN_FORBIDDEN', 'This request origin is not allowed.');
+    }
+    if (unsafe && !source && req.get('Sec-Fetch-Site') === 'cross-site') {
+      throw new ApiError(403, 'ORIGIN_FORBIDDEN', 'This request origin is not allowed.');
+    }
+    if (source === origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, PATCH, DELETE, OPTIONS');
+    }
+    if (req.method === 'OPTIONS') return res.status(204).end();
+    return next();
+  };
+}
+
+/** Wire domain handlers and operation-level rate limits to the server's configuration. */
+export function createApp(db, {
+  origin, trustProxy = false,
+  staticDirectory, log = (event) => console.log(JSON.stringify(event)),
+}) {
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', trustProxy);
+  app.use('/api', requestLog(log));
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    next();
+  });
+  app.use('/api', rateLimit({
+    windowMs: 60000, limit: 240, standardHeaders: 'draft-8', legacyHeaders: false,
+    handler: () => { throw new ApiError(429, 'TOO_MANY_REQUESTS', 'Wait before trying again.'); },
+  }));
+  app.use('/api', browserOrigin(origin));
+  app.use('/api', express.json({ limit: '128kb' }));
+  app.get('/api/health', async (_req, res) => {
+    try {
+      await db.query('SELECT name FROM schema_migrations LIMIT 0');
+    } catch {
+      throw new ApiError(503, 'DATABASE_UNAVAILABLE', 'The database is unavailable.');
+    }
+    res.json({ status: 'ready' });
+  });
+  app.use('/api', () => { throw new ApiError(404, 'NOT_FOUND', 'API route not found.'); });
+  if (staticDirectory) app.use(express.static(staticDirectory));
+  app.use(errorResponse(log));
+  return app;
+}
