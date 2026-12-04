@@ -28,7 +28,7 @@ export const defaultChoices = (item) =>
   Object.fromEntries((item.options ?? []).map((group) => [group.id, group.choices[0].id]));
 
 export const lineKey = ({ itemId, choices = {} }) =>
-  `${itemId}|${Object.keys(choices).sort().map((k) => `${k}:${choices[k]}`).join(',')}`;
+  JSON.stringify([itemId, Object.keys(choices).sort().map((key) => [key, choices[key]])]);
 
 /** Turns a cart line into a priced snapshot, so later menu edits never rewrite an order. */
 export function resolveLine(outlet, line) {

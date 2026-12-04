@@ -142,6 +142,11 @@ async function placeCheckout(outletId, lines, method, resetCart) {
   const intent = checkoutKey(session.userId, JSON.stringify(input));
   const result = intent.checkoutId ? await request(`/checkouts/${intent.checkoutId}`) :
     await write('/orders', 'POST', { ...input, idempotencyKey: intent.key });
+  if (result.code === 'PAYMENT_PENDING' && result.payment?.id) {
+    saveCheckoutResult(intent, { status: 400 });
+    window.location.hash = `/checkout?checkout=${encodeURIComponent(result.payment.id)}&returned=cancel`;
+    return { ok: false };
+  }
   saveCheckoutResult({ ...intent, resetCart }, result);
   if (result.ok && result.payment?.checkoutUrl) {
     window.location.assign(result.payment.checkoutUrl);

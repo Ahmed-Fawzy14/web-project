@@ -46,7 +46,7 @@ function HostedCheckoutReturn({ id, returned }) {
         <div className="d-flex flex-wrap gap-2">
           {failed && <Link className="btn btn-primary" to="/checkout" replace>Return to cart</Link>}
           {url && <a className="btn btn-primary" href={url}>Resume payment</a>}
-          {url && <AsyncButton variant="outline-secondary" pending={checking} onClick={() => check(true)}>Cancel payment</AsyncButton>}
+          {result?.payment?.state === 'pending' && <AsyncButton variant="outline-secondary" pending={checking} onClick={() => check(true)}>Cancel payment</AsyncButton>}
           {result && !failed && <AsyncButton variant="outline-secondary" pending={checking} onClick={() => check()}>Check status</AsyncButton>}
         </div>
       </section>

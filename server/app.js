@@ -44,7 +44,8 @@ async function readWorkspace(client, account) {
   const transactions = queue.orders.filter(({ customerId, payment }) => account && customerId === account.id && payment)
     .map((order) => ({
       id: order.id, ownerId: account.id, orderId: order.id, type: 'payment', method: order.payment.method,
-      amount: order.total, walletDelta: 0, at: order.placedAt, state: 'simulated', note: 'Food order',
+      amount: order.total, walletDelta: 0, at: order.placedAt,
+      state: order.payment.provider === 'stripe_sandbox' ? 'sandbox' : 'simulated', note: 'Food order',
     }));
   const result = {
     user: account ?? null, users, orders: queue.orders, transactions,

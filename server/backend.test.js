@@ -11,6 +11,24 @@ import { migrate } from './platform.js';
 import { seed } from './seed.js';
 import { simulatedPayments } from './payments.js';
 import { stripeSandboxPayments } from './stripe-checkout.js';
+import { snapshotCart } from './catalog.js';
+
+test('separate cart variants retain their prices and preparation times when option IDs contain punctuation', () => {
+  const option = (id, choices) => ({ id, name: id, choices });
+  const choice = (id, priceDelta, prepDelta) => ({ id, name: id, priceDelta, prepDelta });
+  const outlet = {
+    id: 'outlet', open: true,
+    menu: [{ id: 'item', name: 'Item', price: 10, prepMinutes: 2, available: true, options: [
+      option('a', [choice('x,b:y', 5, 1), choice('x', 0, 0)]),
+      option('b', [choice('z', 0, 0), choice('y,b:z', 10, 2)]),
+    ] }],
+  };
+  const lines = snapshotCart(outlet, [
+    { itemId: 'item', qty: 1, choices: { a: 'x,b:y', b: 'z' } },
+    { itemId: 'item', qty: 1, choices: { a: 'x', b: 'y,b:z' } },
+  ]);
+  assert.deepEqual(lines.map(({ qty, unitPrice, prepMinutes }) => [qty, unitPrice, prepMinutes]), [[1, 15, 3], [1, 20, 4]]);
+});
 
 test('T08–T11: orders persist, invalid input fails, and reads require ownership', async () => {
   assert.ok(process.env.TEST_DATABASE_URL, 'Set TEST_DATABASE_URL to a disposable database.');
@@ -156,11 +174,14 @@ test('T08–T11: orders persist, invalid input fails, and reads require ownershi
     const webhooks = new Stripe(secretKey).webhooks;
     let session;
     let creates = 0;
+    let rejectCreate = false;
+    let refundOutcome = 'succeeded';
     const stripe = {
       webhooks,
       checkout: { sessions: {
         async create(params, options) {
           creates += 1;
+          if (rejectCreate) throw Object.assign(new Error('Stripe declined to open checkout'), { type: 'StripeInvalidRequestError' });
           assert.equal(options.idempotencyKey, `otlobauc-checkout-v2:${params.client_reference_id}`);
           assert.equal(params.line_items[0].price_data.unit_amount, 19000);
           assert.equal(params.line_items[0].price_data.currency, 'egp');
@@ -185,8 +206,8 @@ test('T08–T11: orders persist, invalid input fails, and reads require ownershi
       } },
       refunds: { async create(params) {
         assert.equal(params.payment_intent, 'pi_stripe_fixture');
-        assert.equal(params.amount, 1000);
-        return { id: 're_fixture', status: 'succeeded' };
+        assert.ok([1000, 18000].includes(params.amount));
+        return { id: `re_${randomUUID()}`, status: refundOutcome };
       } },
     };
     await start(stripeSandboxPayments({ secretKey, webhookSecret, origin: config.origin, stripe }));
@@ -196,6 +217,10 @@ test('T08–T11: orders persist, invalid input fails, and reads require ownershi
     assert.equal(hosted.body.payment.checkoutUrl, session.url);
     assert.equal(hosted.body.order, undefined);
     assert.equal((await post(stripeInput)).body.payment.id, hosted.body.payment.id);
+    assert.equal((await post({ ...stripeInput, idempotencyKey: randomUUID() })).body.payment.id, hosted.body.payment.id);
+    const differentCart = await post({ ...stripeInput, idempotencyKey: randomUUID(), lines: [{ itemId: 'latte', qty: 1 }] });
+    assert.equal(differentCart.status, 409);
+    assert.equal(differentCart.body.payment.id, hosted.body.payment.id);
     assert.equal(creates, 1);
     const hostedPath = `/checkouts/${hosted.body.payment.id}`;
     assert.equal((await request(hostedPath, { cookie: other.cookie })).status, 404);
@@ -216,15 +241,33 @@ test('T08–T11: orders persist, invalid input fails, and reads require ownershi
     assert.equal((await sendStripe(webhookSecret)).status, 204);
     const confirmed = await request(hostedPath, { cookie: owner.cookie });
     assert.equal(confirmed.body.payment.state, 'paid');
+    assert.equal(confirmed.body.order.payment.provider, 'stripe_sandbox');
     assert.equal(confirmed.body.order.id, pollResult.body.order.id);
     const stripeRefund = await change(`${hostedPath.replace('/checkouts', '/admin/checkouts')}/refunds`, 'POST',
       { ...refundInput, idempotencyKey: randomUUID() }, admin.cookie);
     assert.equal(stripeRefund.body.refund.state, 'paid');
+    const refundPath = `/admin/checkouts/${hosted.body.payment.id}/refunds`;
+    refundOutcome = 'failed';
+    const failedRefund = await change(refundPath, 'POST', { amountPiastres: 18000, idempotencyKey: randomUUID() }, admin.cookie);
+    assert.equal(failedRefund.body.refund.state, 'failed');
+    refundOutcome = 'succeeded';
+    const replacement = await change(refundPath, 'POST', { amountPiastres: 18000, idempotencyKey: randomUUID() }, admin.cookie);
+    assert.equal(replacement.body.refund.state, 'paid');
     const abandoned = await post({ ...stripeInput, idempotencyKey: randomUUID() });
     assert.equal(abandoned.status, 202);
     const canceled = await change(`/checkouts/${abandoned.body.payment.id}/cancel`, 'POST', {}, owner.cookie);
     assert.equal(canceled.body.payment.state, 'failed');
     assert.equal(canceled.body.order, undefined);
+    assert.equal((await post({ ...stripeInput, paymentMethod: 'apple_pay', idempotencyKey: randomUUID() })).status, 400);
+    rejectCreate = true;
+    const unavailable = await post({ ...stripeInput, idempotencyKey: randomUUID() });
+    assert.equal(unavailable.status, 503);
+    assert.equal(unavailable.body.error.code, 'PAYMENT_PENDING');
+    const unopened = await change(`/checkouts/${unavailable.body.payment.id}/cancel`, 'POST', {}, owner.cookie);
+    assert.equal(unopened.body.payment.state, 'failed');
+    assert.equal(unopened.body.order, undefined);
+    rejectCreate = false;
+    assert.equal((await post({ ...stripeInput, idempotencyKey: randomUUID() })).status, 202);
   } finally {
     if (server?.listening) await new Promise((resolve) => server.close(resolve));
     await db.end();

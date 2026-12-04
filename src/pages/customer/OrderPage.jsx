@@ -223,7 +223,9 @@ export default function OrderPage() {
           <section className="card p-3">
             <h2 className="h6">Items</h2>
             <CartSummary lines={order.lines} />
-            {order.payment && <p className="small text-body-secondary mt-2 mb-0">Paid with {METHOD_LABEL[order.payment.method]} (simulated).</p>}
+            {order.payment && <p className="small text-body-secondary mt-2 mb-0">
+              Paid with {METHOD_LABEL[order.payment.method]} ({order.payment.provider === 'stripe_sandbox' ? 'Stripe Sandbox' : 'simulated'}).
+            </p>}
             {!live && <button type="button" className="btn btn-outline-primary btn-sm mt-3" onClick={again}>Order again</button>}
           </section>
         </div>
