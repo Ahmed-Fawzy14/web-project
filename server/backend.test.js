@@ -267,7 +267,10 @@ test('T08–T11: orders persist, invalid input fails, and reads require ownershi
     assert.equal(unopened.body.payment.state, 'failed');
     assert.equal(unopened.body.order, undefined);
     rejectCreate = false;
-    assert.equal((await post({ ...stripeInput, idempotencyKey: randomUUID() })).status, 202);
+    const replacementCheckout = await post({ ...stripeInput, idempotencyKey: randomUUID() });
+    assert.equal(replacementCheckout.status, 202);
+    const cleanup = await change(`/checkouts/${replacementCheckout.body.payment.id}/cancel`, 'POST', {}, owner.cookie);
+    assert.equal(cleanup.body.payment.state, 'failed');
   } finally {
     if (server?.listening) await new Promise((resolve) => server.close(resolve));
     await db.end();
