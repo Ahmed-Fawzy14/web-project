@@ -6,3 +6,6 @@ dist-pages/
 playwright-report/
 test-results/
 .vercel/
+.env
+.env.*
+!.env.example

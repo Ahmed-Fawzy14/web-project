@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
-const evidenceDir = path.resolve('docs/evidence/screenshots');
+const evidenceDir = path.resolve(process.env.E2E_SCREENSHOT_DIR ?? 'docs/evidence/screenshots');
 const state = (page) => page.evaluate(() => JSON.parse(localStorage.getItem('otlobauc.demo-state')));
 const go = (page, route) => page.goto(`/#${route}`);
 const role = (page, name) => page.getByRole('group', { name: 'Demo role switcher' }).getByRole('button', { name, exact: true }).click();
