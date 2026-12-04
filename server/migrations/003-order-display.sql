@@ -1,0 +1,1 @@
+CREATE SEQUENCE order_number START WITH 3001;

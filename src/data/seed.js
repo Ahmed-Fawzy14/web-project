@@ -1,5 +1,5 @@
-import { getBuilding, suggestDeliveryFee, walkingMinutes } from './campus';
-import { DELIVERY_STATUS, ORDER_STATUS, resolveLine } from '../domain/orders';
+import { getBuilding, suggestDeliveryFee, walkingMinutes } from './campus.js';
+import { DELIVERY_STATUS, ORDER_STATUS, resolveLine } from '../domain/orders.js';
 
 /** All people, outlets, prices, phone numbers and orders here are fictional demo data. */
 export const DEMO_PASSWORD = 'demo1234';

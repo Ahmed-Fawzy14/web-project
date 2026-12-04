@@ -46,7 +46,7 @@ export function OutletCard({ outlet }) {
         <p className="small text-body-secondary mb-2">{outlet.cuisine} · {outlet.location}</p>
         {outlet.open ? (
           <div className="d-flex flex-wrap gap-2 align-items-center">
-            <WaitEstimate minutes={outletWaitMinutes(outlet.id, orders, now)} />
+            <WaitEstimate minutes={outlet.waitMinutes ?? outletWaitMinutes(outlet.id, orders, now)} />
             <span className="small text-body-secondary d-inline-flex align-items-center gap-1">
               <Users size={13} aria-hidden="true" /> {queueLength} in queue
             </span>
@@ -168,8 +168,8 @@ export function CartSummary({ lines, deliveryNote }) {
 /** FR-03: position, remaining estimate and status, kept live by the store. */
 export function QueueStatus({ order }) {
   const { orders, now } = useAppState();
-  const ahead = ordersAhead(order, orders).length;
-  const minutes = estimateMinutes(order, orders, now);
+  const ahead = order.ordersAhead ?? ordersAhead(order, orders).length;
+  const minutes = order.estimateMinutes ?? estimateMinutes(order, orders, now);
   const inKitchen = [ORDER_STATUS.QUEUED, ORDER_STATUS.PREPARING].includes(order.status);
 
   return (

@@ -94,7 +94,7 @@ export function editLock(order, orders) {
   if (order.status !== ORDER_STATUS.QUEUED) {
     return { allowed: false, reason: 'Preparation has started, so this order can no longer be edited or cancelled.' };
   }
-  const ahead = ordersAhead(order, orders).length;
+  const ahead = order.ordersAhead ?? ordersAhead(order, orders).length;
   if (ahead <= 2) {
     return {
       allowed: false,

@@ -4,6 +4,7 @@ import { rateLimit } from 'express-rate-limit';
 import { accountsRouter, identifyAccount, readAccount } from './accounts.js';
 import { catalogRouter, listOutlets } from './catalog.js';
 import { ApiError, errorResponse, requestLog, transaction } from './platform.js';
+import { queueRouter, readQueueView } from './queue.js';
 
 /** Permit the intended browser origin and reject untrusted origin writes. */
 function browserOrigin(origin) {
@@ -31,6 +32,7 @@ function browserOrigin(origin) {
 /** Load the current UI's authorized view without handing it the demo's global records. */
 async function readWorkspace(client, account) {
   const outlets = await listOutlets(client);
+  const queue = await readQueueView(client, account);
   const users = account ? [account] : [];
   if (account?.roles.includes('admin')) {
     const { rows } = await client.query(
@@ -38,7 +40,13 @@ async function readWorkspace(client, account) {
     );
     for (const { account_id: id } of rows) users.push(await readAccount(client, id));
   }
-  const result = { user: account ?? null, users, outlets, orders: [], transactions: [] };
+  const transactions = [];
+  const result = {
+    user: account ?? null, users, orders: queue.orders, transactions,
+    outlets: outlets.map((outlet) => ({
+      ...outlet, waitMinutes: queue.waits[outlet.id] ?? 0, queueCount: queue.counts[outlet.id] ?? 0,
+    })),
+  };
   return result;
 }
 
@@ -75,7 +83,7 @@ export function createApp(db, {
     handler: () => { throw new ApiError(429, 'TOO_MANY_REQUESTS', 'Wait before trying again.'); },
   });
   app.use('/api', accountsRouter(db, { secureCookies, authLimit }));
-  app.use('/api', catalogRouter(db));
+  app.use('/api', catalogRouter(db), queueRouter(db));
   app.get('/api/workspace', async (req, res) => {
     const view = await transaction(db, async (client) => {
       await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');

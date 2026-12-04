@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "api": "node --env-file-if-exists=.env server/index.js",
     "db:migrate": "npm run api -- migrate",
+    "db:seed": "npm run api -- seed",
     "test:e2e": "npm run build && playwright test && node scripts/write-test-evidence.mjs",
     "test:report": "playwright show-report"
   },
