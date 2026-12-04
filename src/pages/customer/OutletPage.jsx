@@ -48,7 +48,7 @@ export default function OutletPage() {
         backTo="/"
         backLabel="All outlets"
         actions={outlet.open
-          ? <span className="d-flex gap-2 align-items-center"><WaitEstimate minutes={outletWaitMinutes(outlet.id, orders, now)} /><span className="small text-body-secondary">{outletQueue(orders, outlet.id).length} in queue</span></span>
+          ? <span className="d-flex gap-2 align-items-center"><WaitEstimate minutes={outlet.waitMinutes ?? outletWaitMinutes(outlet.id, orders, now)} /><span className="small text-body-secondary">{outlet.queueCount ?? outletQueue(orders, outlet.id).length} in queue</span></span>
           : <StatusBadge>Closed</StatusBadge>}
       />
       {error && <div className="mb-3"><ErrorAlert>{error}</ErrorAlert></div>}
