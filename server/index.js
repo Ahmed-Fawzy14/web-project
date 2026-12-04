@@ -2,9 +2,10 @@
 import { resolve } from 'node:path';
 import pg from 'pg';
 import { createApp } from './app.js';
+import { createMailer, deliverAccountMail } from './mail.js';
 import { migrate } from './platform.js';
 
-const { DATABASE_URL, PORT = '3001', APP_ORIGIN = 'http://localhost:5173', TRUST_PROXY_HOPS, SERVE_FRONTEND } = process.env;
+const { DATABASE_URL, PORT = '3001', APP_ORIGIN = 'http://localhost:5173', NODE_ENV, TRUST_PROXY_HOPS, SERVE_FRONTEND, SMTP_URL, SMTP_FROM } = process.env;
 if (!DATABASE_URL) throw new Error('Set DATABASE_URL before running the backend.');
 const db = new pg.Pool({ connectionString: DATABASE_URL, connectionTimeoutMillis: 5000 });
 const log = (value) => console.log(JSON.stringify(value));
@@ -17,14 +18,31 @@ if (process.argv[2] === 'migrate') {
     await db.end();
   }
 } else {
+  const sendMail = createMailer({ smtpUrl: SMTP_URL, from: SMTP_FROM, origin: APP_ORIGIN });
   const app = createApp(db, {
-    origin: APP_ORIGIN,
+    origin: APP_ORIGIN, secureCookies: NODE_ENV === 'production',
     trustProxy: TRUST_PROXY_HOPS ? Number(TRUST_PROXY_HOPS) : false, log,
     staticDirectory: SERVE_FRONTEND === 'true' ? resolve('dist') : undefined,
   });
   const server = app.listen(Number(PORT), () => log({ event: 'api_ready', port: Number(PORT) }));
+  let recovering = false;
+  const timer = setInterval(async () => {
+    if (recovering) return;
+    recovering = true;
+    try {
+      await db.query('DELETE FROM sessions WHERE expires_at<=now()');
+      await db.query('DELETE FROM account_tokens WHERE expires_at<=now()');
+      await db.query("DELETE FROM email_outbox WHERE created_at<=now()-interval '30 minutes'");
+      await deliverAccountMail(db, sendMail, log);
+    } catch (error) {
+      log({ event: 'maintenance_failed', type: error.name, code: error.code ?? null });
+    } finally {
+      recovering = false;
+    }
+  }, 30000);
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.once(signal, () => {
+      clearInterval(timer);
       server.close(() => db.end());
     });
   }

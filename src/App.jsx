@@ -25,12 +25,14 @@ import { useCurrentUser } from './store/store';
 function RequireRole({ roles }) {
   const user = useCurrentUser();
   if (!user) return <Navigate to="/login" replace />;
-  if (user.verification.customer !== 'approved') return <Navigate to="/account-status" replace />;
+  if (user.emailVerified === false) return <Navigate to="/account-status" replace />;
+  const approved = user.roles.filter((role) => role !== 'customer' && role !== 'courier' || user.verification[role] === 'approved');
+  if (!approved.length) return <Navigate to="/account-status" replace />;
   if (!roles) return <Outlet />;
   if (roles.includes('courier') && !user.roles.includes('courier') && roles.length === 1 && user.roles.includes('customer')) {
     return <Navigate to="/courier/register" replace />;
   }
-  if (!roles.some((role) => user.roles.includes(role))) return <AccessDenied />;
+  if (!roles.some((role) => approved.includes(role))) return <AccessDenied />;
   return <Outlet />;
 }
 

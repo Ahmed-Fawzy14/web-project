@@ -16,12 +16,15 @@ export function useCommand(command, { delay = 350 } = {}) {
     locked.current = true;
     setPending(true);
     setError(null);
-    await wait(delay);
-    const result = command(...args);
-    locked.current = false;
-    setPending(false);
-    if (!result.ok) setError(result.error);
-    return result;
+    try {
+      if (delay) await wait(delay);
+      const result = await command(...args);
+      if (!result.ok) setError(result.error);
+      return result;
+    } finally {
+      locked.current = false;
+      setPending(false);
+    }
   }, [command, delay]);
 
   return { run, pending, error, setError };
@@ -183,6 +186,7 @@ export function RadioCards({ legend, name, value, options, onChange }) {
               name={name}
               value={option.value}
               checked={value === option.value}
+              disabled={option.disabled}
               onChange={() => onChange(option.value)}
             />
             <label className="btn btn-outline-primary w-100" htmlFor={`${name}-${option.value}`}>{option.label}</label>

@@ -11,6 +11,7 @@ function CourierApplication({ user }) {
   const [confirmed, setConfirmed] = useState(false);
   const [errors, setErrors] = useState({});
   const { run, pending, error } = useCommand(api.applyAsCourier);
+  const rejection = user.verification.courierRejectReason ?? user.verification.rejectReason;
 
   const submit = async (event) => {
     event.preventDefault();
@@ -24,8 +25,8 @@ function CourierApplication({ user }) {
 
   return (
     <form onSubmit={submit} noValidate>
-      {user.verification.rejectReason && user.verification.courier === 'rejected' && (
-        <div className="mb-3"><ErrorAlert>Your last application was not approved: {user.verification.rejectReason}</ErrorAlert></div>
+      {rejection && user.verification.courier === 'rejected' && (
+        <div className="mb-3"><ErrorAlert>Your last application was not approved: {rejection}</ErrorAlert></div>
       )}
       <Field label="Current student ID" error={errors.idFile} hint="JPG, PNG or PDF, up to 5 MB.">
         <input type="file" accept=".jpg,.jpeg,.png,.pdf" onChange={(e) => setIdFile(e.target.files[0] ?? null)} />

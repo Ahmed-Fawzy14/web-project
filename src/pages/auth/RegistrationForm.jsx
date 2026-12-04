@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { AsyncButton, ErrorAlert, Field, SimulatedBadge, useCommand } from '../../components/ui';
 import { validateRegistration } from '../../domain/validation';
 import * as api from '../../store/api';
+import { backendEnabled } from '../../store/mode';
 
 const initial = { name: '', affiliation: 'student', noAucEmail: false, email: '', phone: '', password: '', confirm: '', idFile: null };
 
@@ -70,7 +71,9 @@ export function RegistrationForm({ courier = false }) {
         <input type="file" accept=".jpg,.jpeg,.png,.pdf" onChange={(e) => set('idFile', e.target.files[0] ?? null)} />
       </Field>
       <p className="small text-body-secondary">
-        <SimulatedBadge>Simulated verification</SimulatedBadge> Only the file name is kept. The team reviews it in the admin view.
+        {backendEnabled
+          ? 'Your ID is stored privately for authorized reviewers.'
+          : <><SimulatedBadge>Simulated verification</SimulatedBadge> Only the file name is kept. The team reviews it in the admin view.</>}
       </p>
       {error && <div className="mb-3"><ErrorAlert>{error}</ErrorAlert></div>}
       <AsyncButton type="submit" pending={pending} className="w-100">Submit for review</AsyncButton>

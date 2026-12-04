@@ -4,6 +4,7 @@ import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-do
 import { timeAgo } from '../domain/format';
 import { itemCount } from '../domain/orders';
 import * as api from '../store/api';
+import { backendEnabled } from '../store/mode';
 import { useAppState, useCurrentUser } from '../store/store';
 import { DemoControls } from './DemoControls';
 import { Avatar } from './ui';
@@ -112,9 +113,9 @@ function UserMenu({ user, activeRole }) {
   const [open, setOpen] = useState(false);
   const otherRole = user.roles.find((r) => r !== activeRole && ['customer', 'courier'].includes(r) && ['customer', 'courier'].includes(activeRole));
 
-  const signOut = () => {
-    api.logout();
-    navigate('/login');
+  const signOut = async () => {
+    const result = await api.logout();
+    if (result.ok) navigate('/login');
   };
   const switchRole = () => {
     api.setActiveRole(otherRole);
@@ -171,7 +172,7 @@ export function AppShell() {
         event.preventDefault();
         document.getElementById('main')?.focus();
       }}>Skip to content</a>
-      <DemoBar activeRole={activeRole} />
+      {!backendEnabled && <DemoBar activeRole={activeRole} />}
       <nav className="navbar navbar-expand-md bg-white border-bottom sticky-top" aria-label="Main">
         <div className="container-xl">
           <Link className="navbar-brand fw-bold text-primary d-flex align-items-center gap-2" to={ROLES.find((r) => r.id === activeRole)?.home ?? '/login'}>
