@@ -10,6 +10,8 @@
     "api": "node --env-file-if-exists=.env server/index.js",
     "db:migrate": "npm run api -- migrate",
     "db:seed": "npm run api -- seed",
+    "test:api": "node --env-file-if-exists=.env --test server/backend.test.js",
+    "test:backend-browser": "node --test server/backend-browser.test.js",
     "test:e2e": "npm run build && playwright test && node scripts/write-test-evidence.mjs",
     "test:report": "playwright show-report"
   },

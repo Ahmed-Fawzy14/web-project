@@ -9,10 +9,12 @@ import { lineKey, linesTotal, orderPrepMinutes, outletWaitMinutes, resolveLine }
 import { phoneError } from '../../domain/validation';
 import * as api from '../../store/api';
 import { useAppState, useCurrentUser } from '../../store/store';
+import { backendEnabled } from '../../store/mode';
+import { resumedPaymentMethod } from '../../store/backend-api';
 
 const FULFILMENT = [
   { value: 'pickup', label: 'Pick up' },
-  { value: 'delivery', label: 'Delivery' },
+  { value: 'delivery', label: 'Delivery', disabled: backendEnabled },
 ];
 
 export default function CheckoutPage() {
@@ -20,7 +22,7 @@ export default function CheckoutPage() {
   const user = useCurrentUser();
   const navigate = useNavigate();
   const [fulfilment, setFulfilment] = useState('pickup');
-  const [method, setMethod] = useState('card');
+  const [method, setMethod] = useState(() => backendEnabled ? resumedPaymentMethod(cart, user.id) : 'card');
   const [phone, setPhone] = useState(user.phone);
   const [phoneProblem, setPhoneProblem] = useState(null);
   const { run, pending, error } = useCommand(api.placeOrder, { delay: 600 });
@@ -34,19 +36,27 @@ export default function CheckoutPage() {
   }
 
   const outlet = outlets.find((o) => o.id === cart.outletId);
-  const lines = cart.lines.map((line) => ({ raw: line, ...resolveLine(outlet, line) }));
+  const lines = cart.lines.map((line) => ({
+    raw: line, name: line.itemId, qty: line.qty, unitPrice: 0, prepMinutes: 0, ...resolveLine(outlet, line),
+  }));
   const unavailable = lines.filter((l) => !l.available);
   const total = linesTotal(lines);
-  const wait = Math.ceil(outletWaitMinutes(outlet.id, orders, now) + orderPrepMinutes(lines));
+  const wait = Math.ceil((outlet.waitMinutes ?? outletWaitMinutes(outlet.id, orders, now)) + orderPrepMinutes(lines));
 
   const submit = async (event) => {
     event.preventDefault();
     const problem = phoneError(phone);
     setPhoneProblem(problem);
     if (problem) return;
+    if (phone !== user.phone) {
+      const update = await api.updateProfile({ name: user.name, phone });
+      if (!update.ok) {
+        setPhoneProblem(update.error);
+        return;
+      }
+    }
     const result = await run({ method, wantsDelivery: fulfilment === 'delivery' });
     if (result.ok) {
-      api.updateProfile({ name: user.name, phone });
       navigate(fulfilment === 'delivery' ? `/orders/${result.orderId}/delivery` : `/orders/${result.orderId}`, { replace: true });
     }
   };
@@ -77,7 +87,8 @@ export default function CheckoutPage() {
             <h2 className="h5">How would you like to get it?</h2>
             <RadioCards legend="Pickup or delivery" name="fulfilment" value={fulfilment} options={FULFILMENT} onChange={setFulfilment} />
             <p className="small text-body-secondary mb-0">
-              {fulfilment === 'pickup'
+              {backendEnabled ? `Pickup is available from ${outlet.name} at ${outlet.location}. Delivery is currently unavailable.`
+                : fulfilment === 'pickup'
                 ? `Collect from ${outlet.name} at ${outlet.location} and show your QR code.`
                 : 'After paying for food you join the queue right away, then set your location and offer a separate delivery fee.'}
             </p>

@@ -1,0 +1,51 @@
+name: OtlobAUC checks
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: otlobauc
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:ci-only@127.0.0.1:5432/otlobauc
+      TEST_DATABASE_URL: postgres://postgres:ci-only@127.0.0.1:5432/otlobauc
+      PAYMENT_WEBHOOK_SECRET: ci-only-payment-verification-secret
+      E2E_SCREENSHOT_DIR: test-results/screenshots
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:api
+      - run: npm run build && npx playwright test
+      - name: Verify integrated browser workflow
+        env:
+          APP_ORIGIN: http://127.0.0.1:3001
+          TEST_BROWSER_URL: http://127.0.0.1:3001
+          VITE_USE_BACKEND: 'true'
+          SERVE_FRONTEND: 'true'
+        run: |
+          npm run build
+          node server/index.js &
+          server_pid=$!
+          trap 'kill "$server_pid"' EXIT
+          curl -fsS --retry 12 --retry-all-errors --retry-delay 1 http://127.0.0.1:3001/api/health
+          npm run test:backend-browser

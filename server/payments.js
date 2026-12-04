@@ -1,0 +1,361 @@
+/** Durable checkout, provider event processing, recovery, and refund tracking. */
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { Router } from 'express';
+import { linesTotal } from '../src/domain/orders.js';
+import { requireRole } from './accounts.js';
+import { readOutlet, snapshotCart } from './catalog.js';
+import { ApiError, digest, requiredText, transaction } from './platform.js';
+import { enqueueOrder, readOrder } from './queue.js';
+
+/**
+ * @typedef {{id: string, checkoutId: string, amount: number, outcome: 'paid'|'failed'}} PaymentEvent
+ * Amount is expressed in integer piastres.
+ */
+
+/** Provide predictable card and Apple Pay outcomes for the local demonstration. */
+export function simulatedPayments(mode = 'paid') {
+  return {
+    async charge(checkout) {
+      if (mode === 'pending') return null;
+      return { id: `simulated:${checkout.id}`, checkoutId: checkout.id, amount: checkout.total, outcome: mode };
+    },
+    async lookup(checkout) {
+      if (mode === 'pending') return null;
+      return { id: `simulated:${checkout.id}`, checkoutId: checkout.id, amount: checkout.total, outcome: mode };
+    },
+    async refund({ id, state }) {
+      return { reference: `simulated:${id}`, state: mode === 'paid' ? 'paid' : state === 'paid' ? state : 'failed' };
+    },
+  };
+}
+
+/** Create a stable fingerprint for an intent regardless of JSON key order. */
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonical(value[key])]));
+  }
+  return value;
+}
+
+/** Persist an authorized checkout before doing anything at the payment boundary. */
+async function recordCheckout(client, account, input, wallet) {
+  const outletId = requiredText(input.outletId, 'outlet ID');
+  const key = requiredText(input.idempotencyKey, 'idempotency key', 128);
+  const method = input.paymentMethod;
+  if (!['card', 'apple_pay', 'wallet'].includes(method)) {
+    throw new ApiError(400, 'INVALID_PAYMENT_METHOD', 'Choose a payment method.');
+  }
+  const payload = canonical({ outletId, method, lines: input.lines });
+  const fingerprint = digest(JSON.stringify(payload));
+  await client.query('SELECT id FROM accounts WHERE id=$1 FOR UPDATE', [account.id]);
+  const { rows: [existing] } = await client.query(
+    'SELECT * FROM checkouts WHERE account_id=$1 AND idempotency_key=$2', [account.id, key],
+  );
+  if (existing) {
+    if (existing.input_hash !== fingerprint) throw new ApiError(409, 'CHECKOUT_CONFLICT', 'This checkout key has different input.');
+    return existing;
+  }
+  const { rows: [pending] } = await client.query(
+    "SELECT id FROM checkouts WHERE account_id=$1 AND state='pending'", [account.id],
+  );
+  if (pending) throw new ApiError(409, 'PAYMENT_PENDING', 'An earlier payment is pending. Check it before paying again.');
+  if (method === 'wallet' && !wallet) {
+    throw new ApiError(503, 'WALLET_UNAVAILABLE', 'Wallet payments are unavailable.');
+  }
+  await client.query('SELECT id FROM outlets WHERE id=$1 FOR SHARE', [outletId]);
+  const outlet = await readOutlet(client, outletId);
+  const lines = snapshotCart(outlet, input.lines);
+  const total = Math.round(linesTotal(lines) * 100);
+  const { rows: [checkout] } = await client.query(
+    `INSERT INTO checkouts(id,account_id,outlet_id,idempotency_key,input_hash,method,total,lines,state)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8,'pending') RETURNING *`,
+    [randomUUID(), account.id, outletId, key, fingerprint, method, total, JSON.stringify(lines)],
+  );
+  return checkout;
+}
+
+/** Load the authoritative checkout while holding the lock used by all payment transitions. */
+async function lockCheckout(db, id) {
+  const { rows: [checkout] } = await db.query('SELECT * FROM checkouts WHERE id=$1 FOR UPDATE', [id]);
+  if (!checkout) throw new ApiError(404, 'CHECKOUT_NOT_FOUND', 'Checkout not found.');
+  return checkout;
+}
+
+/** Record a provider outcome and admit paid orders in the same transaction. */
+async function applyOutcome(db, checkout, event) {
+  if (checkout.total !== event.amount) throw new ApiError(409, 'AMOUNT_MISMATCH', 'Payment amount does not match checkout.');
+  const insert = await db.query(
+    `INSERT INTO payment_events(id,checkout_id,outcome,amount) VALUES($1,$2,$3,$4)
+     ON CONFLICT DO NOTHING`, [event.id, checkout.id, event.outcome, event.amount],
+  );
+  if (!insert.rowCount) {
+    const { rows: [saved] } = await db.query('SELECT * FROM payment_events WHERE id=$1', [event.id]);
+    if (saved.checkout_id !== checkout.id || saved.outcome !== event.outcome || saved.amount !== event.amount) {
+      throw new ApiError(409, 'PAYMENT_EVENT_CONFLICT', 'Payment event does not match the original event.');
+    }
+    return checkout;
+  }
+  if (checkout.state === 'paid' || (checkout.state === 'failed' && event.outcome === 'failed')) return checkout;
+  let orderId = null;
+  if (event.outcome === 'paid') {
+    const input = {
+      outletId: checkout.outlet_id, customerId: checkout.account_id, lines: checkout.lines,
+      total: checkout.total, method: checkout.method,
+    };
+    orderId = await enqueueOrder(db, input);
+  }
+  const { rows: [updated] } = await db.query(
+    'UPDATE checkouts SET state=$1, order_id=$2 WHERE id=$3 RETURNING *', [event.outcome, orderId, checkout.id],
+  );
+  return updated;
+}
+
+/**
+ * Process a provider-confirmed event using the same transaction for callbacks and retry recovery.
+ * @param {import('pg').Pool} db PostgreSQL pool for the atomic completion.
+ * @param {PaymentEvent} event Verified provider outcome.
+ * @returns {Promise<object>} The saved checkout state.
+ */
+export async function processPaymentEvent(db, event) {
+  const result = await transaction(db, async (client) => {
+    const checkout = await lockCheckout(client, event.checkoutId);
+    if (checkout.method === 'wallet') throw new ApiError(409, 'PAYMENT_METHOD_MISMATCH', 'This checkout does not accept provider events.');
+    return applyOutcome(client, checkout, event);
+  });
+  return result;
+}
+
+/** Settle a pending checkout with a provider or the single S10 wallet ledger. */
+async function settleCheckout(db, { provider, wallet }, checkout) {
+  if (checkout.state !== 'pending') return checkout;
+  if (checkout.method === 'wallet') {
+    if (!wallet) return checkout;
+    return transaction(db, async (client) => {
+      const pending = await lockCheckout(client, checkout.id);
+      if (pending.state !== 'pending') return pending;
+      const paid = await wallet.debit(client, pending.account_id, pending.total, pending.id);
+      const event = { id: `wallet:${pending.id}`, outcome: paid ? 'paid' : 'failed', amount: pending.total };
+      return applyOutcome(client, pending, event);
+    });
+  }
+  // Provider adapters must use the persisted checkout ID as their idempotency key.
+  const event = await provider.charge(checkout);
+  const result = event ? await processPaymentEvent(db, event) : checkout;
+  return result;
+}
+
+/** Retry unfinished payment work and retain its pending state when the provider is unavailable. */
+export async function recoverPayments(db, services, log) {
+  const { rows } = await db.query(
+    `SELECT * FROM checkouts WHERE state='pending' ORDER BY last_retry_at NULLS FIRST, created_at LIMIT 30`,
+  );
+  for (const checkout of rows) {
+    const claim = await db.query(
+      `UPDATE checkouts SET last_retry_at=now() WHERE id=$1 AND state='pending'
+       AND (last_retry_at IS NULL OR last_retry_at<now()-interval '20 seconds')`, [checkout.id],
+    );
+    if (!claim.rowCount) continue;
+    try {
+      const confirmed = checkout.method !== 'wallet' && await services.provider.lookup?.(checkout);
+      if (confirmed) await processPaymentEvent(db, confirmed);
+      else await settleCheckout(db, services, checkout);
+    } catch (error) {
+      log({ event: 'payment_recovery_failed', checkoutId: checkout.id, type: error.name });
+    }
+  }
+  const refunds = await db.query(
+    `SELECT * FROM refunds WHERE state<>'paid' AND attempts<5
+     AND (last_attempt_at IS NULL OR last_attempt_at<now()-interval '1 minute')
+     ORDER BY updated_at LIMIT 30`,
+  );
+  for (const refund of refunds.rows) {
+    try {
+      await dispatchRefund(db, services.provider, refund);
+    } catch (error) {
+      log({ event: 'refund_recovery_failed', refundId: refund.id, type: error.name });
+    }
+  }
+}
+
+/** Verify the provider signature before parsing and accepting a callback. */
+function readPaymentEvent(raw, signature, secret) {
+  if (!Buffer.isBuffer(raw) || !/^[a-f0-9]{64}$/.test(signature ?? '')) {
+    throw new ApiError(401, 'INVALID_SIGNATURE', 'Payment signature is invalid.');
+  }
+  const expected = createHmac('sha256', secret).update(raw).digest();
+  if (!timingSafeEqual(expected, Buffer.from(signature, 'hex'))) {
+    throw new ApiError(401, 'INVALID_SIGNATURE', 'Payment signature is invalid.');
+  }
+  let event;
+  try {
+    event = JSON.parse(raw.toString());
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new ApiError(400, 'INVALID_PAYMENT_EVENT', 'Payment event is invalid.');
+  }
+  const id = requiredText(event?.id, 'event ID', 200);
+  const checkoutId = requiredText(event.checkoutId, 'checkout ID', 200);
+  if (!['paid', 'failed'].includes(event.outcome) || !Number.isSafeInteger(event.amount) || event.amount < 0) {
+    throw new ApiError(400, 'INVALID_PAYMENT_EVENT', 'Payment event is invalid.');
+  }
+  return { id, checkoutId, outcome: event.outcome, amount: event.amount };
+}
+
+/** Mount the signed callback ahead of JSON body parsing. */
+export function webhookHandler(db, secret) {
+  return async (req, res) => {
+    const event = readPaymentEvent(req.body, req.get('X-Payment-Signature'), secret);
+    await processPaymentEvent(db, event);
+    res.status(204).end();
+  };
+}
+
+/** Expose pending, failed and paid state to the owner with the documented order response. */
+async function checkoutResponse(db, req, res, checkout, created = false) {
+  const payment = { id: checkout.id, state: checkout.state, amount: checkout.total / 100 };
+  if (checkout.state === 'failed' && created) {
+    return res.status(402).json({ payment, error: { code: 'PAYMENT_DECLINED', message: 'Payment was declined. Your cart is still available.' } });
+  }
+  if (checkout.state !== 'paid') return res.status(created ? 202 : 200).json({ payment });
+  const order = await readOrder(db, req.account, checkout.order_id);
+  const result = res.status(created ? 201 : 200).json({ order, payment });
+  return result;
+}
+
+/** Reserve a refund against the paid total and keep its status visible on provider failure. */
+async function reserveRefund(db, checkoutId, amount, refundId) {
+  const checkout = await lockCheckout(db, checkoutId);
+  if (checkout.state !== 'paid' || checkout.method === 'wallet') {
+    throw new ApiError(409, 'REFUND_UNAVAILABLE', 'This checkout cannot receive a provider refund.');
+  }
+  const { rows: [existing] } = await db.query('SELECT * FROM refunds WHERE id=$1', [refundId]);
+  if (existing) {
+    if (existing.checkout_id !== checkoutId || existing.amount !== amount) {
+      throw new ApiError(409, 'REFUND_CONFLICT', 'This refund key has different input.');
+    }
+    return existing;
+  }
+  const { rows: [totals] } = await db.query('SELECT COALESCE(sum(amount),0) AS total FROM refunds WHERE checkout_id=$1', [checkoutId]);
+  if (Number(totals.total) + amount > checkout.total) {
+    throw new ApiError(409, 'REFUND_EXCEEDS_PAYMENT', 'Refund exceeds the remaining paid balance.');
+  }
+  const { rows: [refund] } = await db.query(
+    `INSERT INTO refunds(id,checkout_id,amount,state) VALUES($1,$2,$3,'pending') RETURNING *`,
+    [refundId, checkoutId, amount],
+  );
+  return refund;
+}
+
+/** Record a new lease and its audit row in the same transaction. */
+async function claimRefund(client, refundId) {
+  const { rows: [claimed] } = await client.query(
+    `UPDATE refunds SET attempts=attempts+1, last_attempt_at=now(), updated_at=now() WHERE id=$1
+     AND state<>'paid' AND (last_attempt_at IS NULL OR last_attempt_at<now()-interval '1 minute')
+     RETURNING *`, [refundId],
+  );
+  if (claimed) await client.query(
+    "INSERT INTO refund_attempts(refund_id,attempt,state) VALUES($1,$2,'started')", [refundId, claimed.attempts],
+  );
+  return claimed;
+}
+
+/** Lease a refund attempt before calling the provider with the durable refund ID as its idempotency key. */
+async function dispatchRefund(db, provider, refund) {
+  const claimed = await transaction(db, (client) => claimRefund(client, refund.id));
+  if (!claimed) {
+    const { rows: [current] } = await db.query('SELECT * FROM refunds WHERE id=$1', [refund.id]);
+    return current;
+  }
+  let result;
+  try {
+    result = await provider.refund(claimed);
+  } catch (error) {
+    await db.query(
+      "UPDATE refund_attempts SET state='unknown',finished_at=now() WHERE refund_id=$1 AND attempt=$2",
+      [claimed.id, claimed.attempts],
+    );
+    throw error;
+  }
+  const updated = await transaction(db, async (client) => {
+    await client.query(
+      'UPDATE refund_attempts SET state=$1,provider_reference=$2,finished_at=now() WHERE refund_id=$3 AND attempt=$4',
+      [result.state, result.reference, claimed.id, claimed.attempts],
+    );
+    const { rows: [saved] } = await client.query(
+      `UPDATE refunds SET state=$1, provider_reference=$2, updated_at=now() WHERE id=$3
+       AND state<>'paid' AND attempts=$4 RETURNING *`,
+      [result.state, result.reference, claimed.id, claimed.attempts],
+    );
+    return saved;
+  });
+  return updated ?? claimed;
+}
+
+/** Validate the amount and idempotency key before reserving a refund. */
+function refundInput(body) {
+  const amount = body?.amountPiastres;
+  if (!Number.isSafeInteger(amount) || amount < 1 || amount > 2147483647) {
+    throw new ApiError(400, 'INVALID_REFUND', 'Enter a positive amount in piastres.');
+  }
+  const refundId = requiredText(body.idempotencyKey, 'refund key', 128);
+  return { amount, refundId };
+}
+
+/** Create checkout and admin financial operations against the selected payment adapter. */
+export function paymentRouter(db, services) {
+  const router = Router();
+  router.post('/orders', async (req, res) => {
+    requireRole(req.account, 'customer');
+    const checkout = await transaction(db, (client) => recordCheckout(client, req.account, req.body ?? {}, services.wallet));
+    const result = await settleCheckout(db, services, checkout);
+    await checkoutResponse(db, req, res, result, true);
+  });
+  router.get('/checkouts', async (req, res) => {
+    requireRole(req.account, 'customer');
+    const { rows } = await db.query(
+      `SELECT id,state,total,order_id FROM checkouts WHERE account_id=$1
+       ORDER BY created_at DESC LIMIT 20`, [req.account.id],
+    );
+    res.json({ checkouts: rows.map((checkout) => ({
+      id: checkout.id, state: checkout.state, amount: checkout.total / 100, orderId: checkout.order_id,
+    })) });
+  });
+  router.get('/checkouts/:id', async (req, res) => {
+    requireRole(req.account, 'customer');
+    const { rows: [checkout] } = await db.query('SELECT * FROM checkouts WHERE id=$1 AND account_id=$2',
+      [req.params.id, req.account.id]);
+    if (!checkout) throw new ApiError(404, 'CHECKOUT_NOT_FOUND', 'Checkout not found.');
+    await checkoutResponse(db, req, res, checkout);
+  });
+  router.get('/checkouts/:id/refunds', async (req, res) => {
+    requireRole(req.account, 'customer');
+    const owner = await db.query('SELECT id FROM checkouts WHERE id=$1 AND account_id=$2', [req.params.id, req.account.id]);
+    if (!owner.rowCount) throw new ApiError(404, 'CHECKOUT_NOT_FOUND', 'Checkout not found.');
+    const { rows: refunds } = await db.query(
+      `SELECT id,state,amount,attempts,updated_at FROM refunds WHERE checkout_id=$1 ORDER BY updated_at DESC`, [req.params.id],
+    );
+    res.json({ refunds: refunds.map((refund) => ({ ...refund, amount: refund.amount / 100, destination: 'original' })) });
+  });
+  router.post('/admin/checkouts/:id/refunds', async (req, res) => {
+    requireRole(req.account, 'admin');
+    const { amount, refundId } = refundInput(req.body);
+    const refund = await transaction(db, (client) => reserveRefund(client, req.params.id, amount, refundId));
+    const updated = await dispatchRefund(db, services.provider, refund);
+    res.json({ refund: updated });
+  });
+  router.get('/admin/reconciliation', async (req, res) => {
+    requireRole(req.account, 'admin');
+    const { rows: checkouts } = await db.query(
+      `SELECT c.id, c.state, c.total, c.order_id, count(e.id) FILTER (WHERE e.outcome='paid')::int AS paid_events
+       FROM checkouts c LEFT JOIN payment_events e ON e.checkout_id=c.id GROUP BY c.id
+       HAVING c.state='pending' OR count(e.id) FILTER (WHERE e.outcome='paid') > 1
+       OR (c.state='paid' AND count(e.id) FILTER (WHERE e.outcome='paid') = 0)
+       ORDER BY c.created_at DESC LIMIT 100`,
+    );
+    const { rows: refunds } = await db.query("SELECT * FROM refunds WHERE state<>'paid' ORDER BY updated_at DESC LIMIT 100");
+    const { rows: attempts } = await db.query('SELECT * FROM refund_attempts ORDER BY started_at DESC LIMIT 100');
+    res.json({ checkouts, refunds, attempts });
+  });
+  return router;
+}

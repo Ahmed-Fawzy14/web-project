@@ -3,6 +3,7 @@ import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { accountsRouter, identifyAccount, readAccount } from './accounts.js';
 import { catalogRouter, listOutlets } from './catalog.js';
+import { paymentRouter, simulatedPayments, webhookHandler } from './payments.js';
 import { ApiError, errorResponse, requestLog, transaction } from './platform.js';
 import { queueRouter, readQueueView } from './queue.js';
 
@@ -40,7 +41,11 @@ async function readWorkspace(client, account) {
     );
     for (const { account_id: id } of rows) users.push(await readAccount(client, id));
   }
-  const transactions = [];
+  const transactions = queue.orders.filter(({ customerId, payment }) => account && customerId === account.id && payment)
+    .map((order) => ({
+      id: order.id, ownerId: account.id, orderId: order.id, type: 'payment', method: order.payment.method,
+      amount: order.total, walletDelta: 0, at: order.placedAt, state: 'simulated', note: 'Food order',
+    }));
   const result = {
     user: account ?? null, users, orders: queue.orders, transactions,
     outlets: outlets.map((outlet) => ({
@@ -52,10 +57,12 @@ async function readWorkspace(client, account) {
 
 /** Wire domain handlers and operation-level rate limits to the server's configuration. */
 export function createApp(db, {
-  origin, secureCookies = false, trustProxy = false,
+  origin, paymentSecret, secureCookies = false, trustProxy = false, provider = simulatedPayments(), wallet,
   staticDirectory, log = (event) => console.log(JSON.stringify(event)),
 }) {
+  if (!paymentSecret) throw new Error('A payment webhook secret is required.');
   const app = express();
+  const services = { provider, wallet };
   app.disable('x-powered-by');
   app.set('trust proxy', trustProxy);
   app.use('/api', requestLog(log));
@@ -67,11 +74,12 @@ export function createApp(db, {
     windowMs: 60000, limit: 240, standardHeaders: 'draft-8', legacyHeaders: false,
     handler: () => { throw new ApiError(429, 'TOO_MANY_REQUESTS', 'Wait before trying again.'); },
   }));
+  app.post('/api/payments/webhook', express.raw({ type: 'application/json', limit: '32kb' }), webhookHandler(db, paymentSecret));
   app.use('/api', browserOrigin(origin));
   app.use('/api', express.json({ limit: '128kb' }));
   app.get('/api/health', async (_req, res) => {
     try {
-      await db.query('SELECT name FROM schema_migrations LIMIT 0');
+      await db.query('SELECT refund_id FROM refund_attempts LIMIT 0');
     } catch {
       throw new ApiError(503, 'DATABASE_UNAVAILABLE', 'The database is unavailable.');
     }
@@ -83,7 +91,7 @@ export function createApp(db, {
     handler: () => { throw new ApiError(429, 'TOO_MANY_REQUESTS', 'Wait before trying again.'); },
   });
   app.use('/api', accountsRouter(db, { secureCookies, authLimit }));
-  app.use('/api', catalogRouter(db), queueRouter(db));
+  app.use('/api', catalogRouter(db), queueRouter(db), paymentRouter(db, services));
   app.get('/api/workspace', async (req, res) => {
     const view = await transaction(db, async (client) => {
       await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
