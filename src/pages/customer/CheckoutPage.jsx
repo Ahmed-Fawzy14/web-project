@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ShoppingBag } from 'lucide-react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { CartSummary, QuantityStepper, WaitEstimate } from '../../components/orders';
 import { PaymentPanel } from '../../components/PaymentPanel';
 import { AsyncButton, EmptyState, ErrorAlert, Field, PageHeader, RadioCards, useCommand } from '../../components/ui';
@@ -10,14 +10,59 @@ import { phoneError } from '../../domain/validation';
 import * as api from '../../store/api';
 import { useAppState, useCurrentUser } from '../../store/store';
 import { backendEnabled } from '../../store/mode';
-import { resumedPaymentMethod } from '../../store/backend-api';
+import { hostedCheckoutStatus, resumedPaymentMethod } from '../../store/backend-api';
 
 const FULFILMENT = [
   { value: 'pickup', label: 'Pick up' },
   { value: 'delivery', label: 'Delivery', disabled: backendEnabled },
 ];
 
+/** Read Stripe's result on the server before navigating to a confirmed order. */
+function HostedCheckoutReturn({ id, returned }) {
+  const [result, setResult] = useState(null);
+  const [checking, setChecking] = useState(false);
+  useEffect(() => {
+    let active = true;
+    hostedCheckoutStatus(id).then((response) => { if (active) setResult(response); });
+    return () => { active = false; };
+  }, [id]);
+
+  if (result?.order) return <Navigate to={`/orders/${result.order.id}`} replace />;
+  const failed = result?.payment?.state === 'failed';
+  const url = result?.payment?.checkoutUrl;
+  const check = async (cancel = false) => {
+    setChecking(true);
+    setResult(await hostedCheckoutStatus(id, cancel));
+    setChecking(false);
+  };
+  return (
+    <>
+      <PageHeader title="Checkout" />
+      <section className="card p-3">
+        {result?.error && <ErrorAlert>{result.error}</ErrorAlert>}
+        <p role="status">{!result || checking ? 'Checking payment…' : failed ? 'Payment session closed. Your cart is still available.' :
+          returned === 'cancel' ? 'You left Stripe Checkout. You can resume it or cancel this payment.' :
+          'Your payment has not been confirmed yet.'}</p>
+        <div className="d-flex flex-wrap gap-2">
+          {failed && <Link className="btn btn-primary" to="/checkout" replace>Return to cart</Link>}
+          {url && <a className="btn btn-primary" href={url}>Resume payment</a>}
+          {url && <AsyncButton variant="outline-secondary" pending={checking} onClick={() => check(true)}>Cancel payment</AsyncButton>}
+          {result && !failed && <AsyncButton variant="outline-secondary" pending={checking} onClick={() => check()}>Check status</AsyncButton>}
+        </div>
+      </section>
+    </>
+  );
+}
+
 export default function CheckoutPage() {
+  const [query] = useSearchParams();
+  const checkoutId = query.get('checkout');
+  return backendEnabled && checkoutId
+    ? <HostedCheckoutReturn key={checkoutId} id={checkoutId} returned={query.get('returned')} />
+    : <CheckoutForm />;
+}
+
+function CheckoutForm() {
   const { cart, outlets, orders, now } = useAppState();
   const user = useCurrentUser();
   const navigate = useNavigate();

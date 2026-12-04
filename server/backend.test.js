@@ -4,11 +4,13 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import pg from 'pg';
+import Stripe from 'stripe';
 import { createApp } from './app.js';
 import { deliverAccountMail } from './mail.js';
 import { migrate } from './platform.js';
 import { seed } from './seed.js';
 import { simulatedPayments } from './payments.js';
+import { stripeSandboxPayments } from './stripe-checkout.js';
 
 test('T08–T11: orders persist, invalid input fails, and reads require ownership', async () => {
   assert.ok(process.env.TEST_DATABASE_URL, 'Set TEST_DATABASE_URL to a disposable database.');
@@ -147,6 +149,82 @@ test('T08–T11: orders persist, invalid input fails, and reads require ownershi
     assert.equal(refundStatus.body.refunds[0].attempts, 1);
     assert.equal(refundStatus.body.refunds[0].state, 'failed');
     assert.equal(refundStatus.body.refunds[0].amount, 10);
+
+    await new Promise((resolve) => server.close(resolve));
+    const secretKey = 'sk_test_local_fixture';
+    const webhookSecret = 'whsec_local_stripe_fixture';
+    const webhooks = new Stripe(secretKey).webhooks;
+    let session;
+    let creates = 0;
+    const stripe = {
+      webhooks,
+      checkout: { sessions: {
+        async create(params, options) {
+          creates += 1;
+          assert.equal(options.idempotencyKey, `otlobauc-checkout-v2:${params.client_reference_id}`);
+          assert.equal(params.line_items[0].price_data.unit_amount, 19000);
+          assert.equal(params.line_items[0].price_data.currency, 'egp');
+          assert.deepEqual(params.allowed_payment_method_types, ['card']);
+          assert.match(params.success_url, /#\/checkout\?checkout=/);
+          session = {
+            id: `cs_test_${randomUUID()}`, livemode: false, mode: 'payment',
+            currency: 'egp', amount_total: 19000, metadata: params.metadata, client_reference_id: params.client_reference_id,
+            status: 'open', payment_status: 'unpaid', url: 'https://checkout.stripe.com/c/pay/test',
+          };
+          return session;
+        },
+        async retrieve(id) {
+          assert.equal(id, session.id);
+          return session;
+        },
+        async expire(id) {
+          assert.equal(id, session.id);
+          session = { ...session, status: 'expired', url: null };
+          return session;
+        },
+      } },
+      refunds: { async create(params) {
+        assert.equal(params.payment_intent, 'pi_stripe_fixture');
+        assert.equal(params.amount, 1000);
+        return { id: 're_fixture', status: 'succeeded' };
+      } },
+    };
+    await start(stripeSandboxPayments({ secretKey, webhookSecret, origin: config.origin, stripe }));
+    const stripeInput = { ...body, idempotencyKey: randomUUID(), paymentMethod: 'card' };
+    const hosted = await post(stripeInput);
+    assert.equal(hosted.status, 202);
+    assert.equal(hosted.body.payment.checkoutUrl, session.url);
+    assert.equal(hosted.body.order, undefined);
+    assert.equal((await post(stripeInput)).body.payment.id, hosted.body.payment.id);
+    assert.equal(creates, 1);
+    const hostedPath = `/checkouts/${hosted.body.payment.id}`;
+    assert.equal((await request(hostedPath, { cookie: other.cookie })).status, 404);
+    assert.equal((await request(hostedPath, { cookie: owner.cookie })).body.payment.state, 'pending');
+    session = { ...session, status: 'complete', payment_status: 'paid', payment_intent: 'pi_stripe_fixture' };
+    const stripeEvent = JSON.stringify({
+      id: 'evt_fixture', type: 'checkout.session.completed', livemode: false, data: { object: session },
+    });
+    const sendStripe = (secret) => request('/payments/stripe/webhook', {
+      method: 'POST', rawBody: stripeEvent,
+      headers: { 'Stripe-Signature': webhooks.generateTestHeaderString({ payload: stripeEvent, secret }) },
+    });
+    assert.equal((await sendStripe('wrong-secret')).status, 401);
+    const [callbackResult, pollResult] = await Promise.all([
+      sendStripe(webhookSecret), request(hostedPath, { cookie: owner.cookie }),
+    ]);
+    assert.equal(callbackResult.status, 204);
+    assert.equal((await sendStripe(webhookSecret)).status, 204);
+    const confirmed = await request(hostedPath, { cookie: owner.cookie });
+    assert.equal(confirmed.body.payment.state, 'paid');
+    assert.equal(confirmed.body.order.id, pollResult.body.order.id);
+    const stripeRefund = await change(`${hostedPath.replace('/checkouts', '/admin/checkouts')}/refunds`, 'POST',
+      { ...refundInput, idempotencyKey: randomUUID() }, admin.cookie);
+    assert.equal(stripeRefund.body.refund.state, 'paid');
+    const abandoned = await post({ ...stripeInput, idempotencyKey: randomUUID() });
+    assert.equal(abandoned.status, 202);
+    const canceled = await change(`/checkouts/${abandoned.body.payment.id}/cancel`, 'POST', {}, owner.cookie);
+    assert.equal(canceled.body.payment.state, 'failed');
+    assert.equal(canceled.body.order, undefined);
   } finally {
     if (server?.listening) await new Promise((resolve) => server.close(resolve));
     await db.end();

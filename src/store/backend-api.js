@@ -24,13 +24,14 @@ async function request(path, method = 'GET', body) {
 }
 
 /** Store only the current server view, retaining the local cart for the same account. */
-function applyWorkspace({ user, users, orders, outlets, transactions }) {
+function applyWorkspace({ user, users, orders, outlets, transactions, paymentProvider }) {
   const previous = getState();
   const sameAccount = previous.session.userId === (user?.id ?? null);
   const activeRole = sameAccount && user?.roles.includes(previous.session.activeRole)
     ? previous.session.activeRole : user?.roles[0] ?? null;
   setState({
     ...previous, users, orders, outlets, transactions, now: Date.now(),
+    paymentProvider: paymentProvider ?? previous.paymentProvider,
     session: { userId: user?.id ?? null, activeRole },
     cart: sameAccount ? previous.cart : readSavedCart(user?.id),
     demo: { ...previous.demo, outletsMode: 'normal' },
@@ -124,7 +125,9 @@ function saveCheckoutResult(intent, result) {
     const terminal = ['paid', 'failed'].includes(result.payment?.state) || result.status === 400;
     const updated = pending.flatMap((record) => {
       if (record.key !== intent.key) return [record];
-      return terminal ? [] : [{ ...record, checkoutId: result.payment?.id ?? intent.checkoutId }];
+      return terminal ? [] : [{
+        ...record, resetCart: intent.resetCart, checkoutId: result.payment?.id ?? intent.checkoutId,
+      }];
     });
     sessionStorage.setItem('otlobauc.checkout', JSON.stringify(updated));
   } catch {
@@ -139,7 +142,11 @@ async function placeCheckout(outletId, lines, method, resetCart) {
   const intent = checkoutKey(session.userId, JSON.stringify(input));
   const result = intent.checkoutId ? await request(`/checkouts/${intent.checkoutId}`) :
     await write('/orders', 'POST', { ...input, idempotencyKey: intent.key });
-  saveCheckoutResult(intent, result);
+  saveCheckoutResult({ ...intent, resetCart }, result);
+  if (result.ok && result.payment?.checkoutUrl) {
+    window.location.assign(result.payment.checkoutUrl);
+    return { ok: false };
+  }
   if (result.payment?.state === 'pending') return { ok: false, error: 'Payment is pending. Submit the same cart to check its status.' };
   if (result.payment?.state === 'failed') return { ok: false, error: 'Payment was declined. Your cart is still available.' };
   if (!result.ok) return result;
@@ -148,6 +155,33 @@ async function placeCheckout(outletId, lines, method, resetCart) {
   const sameCart = current.cart.outletId === outletId && current.cart.lines === lines;
   if (resetCart && sameCart && current.session.userId === session.userId) setState({ ...current, cart: emptyCart });
   return { ok: true, orderId: result.order.id };
+}
+
+/** Confirm a hosted return through the authenticated API and clear only the cart that was paid. */
+export async function hostedCheckoutStatus(id, cancel = false) {
+  const { session } = getState();
+  const path = `/checkouts/${encodeURIComponent(id)}`;
+  const result = await (cancel ? request(`${path}/cancel`, 'POST') : request(path));
+  if (!result.ok || !['paid', 'failed'].includes(result.payment?.state)) return result;
+  try {
+    const records = JSON.parse(sessionStorage.getItem('otlobauc.checkout') ?? '[]');
+    const intent = records.find((record) => record.checkoutId === id && record.accountId === session.userId);
+    if (intent) {
+      saveCheckoutResult(intent, result);
+      if (result.payment.state === 'paid' && intent.resetCart) {
+        const current = getState();
+        const input = JSON.parse(intent.payload);
+        if (current.session.userId === session.userId && current.cart.outletId === input.outletId &&
+            JSON.stringify(current.cart.lines) === JSON.stringify(input.lines)) {
+          setState({ ...current, cart: emptyCart });
+        }
+      }
+    }
+  } catch {
+    // The order still appears even if this browser has no saved checkout intent.
+  }
+  if (result.payment.state === 'paid') await refreshWorkspace();
+  return result;
 }
 
 /** Clear account state immediately after the server revokes the session. */

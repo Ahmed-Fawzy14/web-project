@@ -3,7 +3,7 @@ import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { accountsRouter, identifyAccount, readAccount } from './accounts.js';
 import { catalogRouter, listOutlets } from './catalog.js';
-import { paymentRouter, simulatedPayments, webhookHandler } from './payments.js';
+import { paymentRouter, simulatedPayments, stripeWebhookHandler, webhookHandler } from './payments.js';
 import { ApiError, errorResponse, requestLog, transaction } from './platform.js';
 import { queueRouter, readQueueView } from './queue.js';
 
@@ -60,7 +60,7 @@ export function createApp(db, {
   origin, paymentSecret, secureCookies = false, trustProxy = false, provider = simulatedPayments(), wallet,
   staticDirectory, log = (event) => console.log(JSON.stringify(event)),
 }) {
-  if (!paymentSecret) throw new Error('A payment webhook secret is required.');
+  if (!provider.verifyWebhook && !paymentSecret) throw new Error('A payment webhook secret is required.');
   const app = express();
   const services = { provider, wallet };
   app.disable('x-powered-by');
@@ -74,12 +74,16 @@ export function createApp(db, {
     windowMs: 60000, limit: 240, standardHeaders: 'draft-8', legacyHeaders: false,
     handler: () => { throw new ApiError(429, 'TOO_MANY_REQUESTS', 'Wait before trying again.'); },
   }));
-  app.post('/api/payments/webhook', express.raw({ type: 'application/json', limit: '32kb' }), webhookHandler(db, paymentSecret));
+  if (provider.verifyWebhook) {
+    app.post('/api/payments/stripe/webhook', express.raw({ type: 'application/json', limit: '256kb' }), stripeWebhookHandler(db, provider));
+  } else {
+    app.post('/api/payments/webhook', express.raw({ type: 'application/json', limit: '32kb' }), webhookHandler(db, paymentSecret));
+  }
   app.use('/api', browserOrigin(origin));
   app.use('/api', express.json({ limit: '128kb' }));
   app.get('/api/health', async (_req, res) => {
     try {
-      await db.query('SELECT refund_id FROM refund_attempts LIMIT 0');
+      await db.query('SELECT provider FROM checkouts LIMIT 0');
     } catch {
       throw new ApiError(503, 'DATABASE_UNAVAILABLE', 'The database is unavailable.');
     }
@@ -97,7 +101,7 @@ export function createApp(db, {
       await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
       return readWorkspace(client, req.account);
     });
-    res.json(view);
+    res.json({ ...view, paymentProvider: provider.name });
   });
   app.use('/api', () => { throw new ApiError(404, 'NOT_FOUND', 'API route not found.'); });
   if (staticDirectory) app.use(express.static(staticDirectory));

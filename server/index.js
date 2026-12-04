@@ -6,9 +6,11 @@ import { createMailer, deliverAccountMail } from './mail.js';
 import { recoverPayments, simulatedPayments } from './payments.js';
 import { migrate } from './platform.js';
 import { seed } from './seed.js';
+import { stripeSandboxPayments } from './stripe-checkout.js';
 
 const { DATABASE_URL, PORT = '3001', APP_ORIGIN = 'http://localhost:5173', PAYMENT_WEBHOOK_SECRET,
-  SIMULATED_PAYMENT_OUTCOME = 'paid', NODE_ENV, TRUST_PROXY_HOPS, SERVE_FRONTEND, SMTP_URL, SMTP_FROM } = process.env;
+  SIMULATED_PAYMENT_OUTCOME = 'paid', NODE_ENV, TRUST_PROXY_HOPS, SERVE_FRONTEND, SMTP_URL, SMTP_FROM,
+  PAYMENT_PROVIDER = 'simulated', STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET } = process.env;
 if (!DATABASE_URL) throw new Error('Set DATABASE_URL before running the backend.');
 const db = new pg.Pool({ connectionString: DATABASE_URL, connectionTimeoutMillis: 5000 });
 const log = (value) => console.log(JSON.stringify(value));
@@ -25,7 +27,10 @@ if (['migrate', 'seed'].includes(process.argv[2])) {
   if (!['paid', 'failed', 'pending'].includes(SIMULATED_PAYMENT_OUTCOME)) {
     throw new Error('Invalid SIMULATED_PAYMENT_OUTCOME.');
   }
-  const provider = simulatedPayments(SIMULATED_PAYMENT_OUTCOME);
+  if (!['simulated', 'stripe_sandbox'].includes(PAYMENT_PROVIDER)) throw new Error('Unknown payment provider.');
+  const provider = PAYMENT_PROVIDER === 'stripe_sandbox'
+    ? stripeSandboxPayments({ secretKey: STRIPE_SECRET_KEY, webhookSecret: STRIPE_WEBHOOK_SECRET, origin: APP_ORIGIN })
+    : simulatedPayments(SIMULATED_PAYMENT_OUTCOME);
   const sendMail = createMailer({ smtpUrl: SMTP_URL, from: SMTP_FROM, origin: APP_ORIGIN });
   const app = createApp(db, {
     origin: APP_ORIGIN, paymentSecret: PAYMENT_WEBHOOK_SECRET, secureCookies: NODE_ENV === 'production',

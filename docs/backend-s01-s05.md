@@ -87,11 +87,32 @@ npm run api
 
 Back up with `pg_dump -Fc -f otlobauc.dump` using the database connection through the PostgreSQL environment. Restore with `pg_restore --exit-on-error -d otlobauc_restore otlobauc.dump` into an empty database. Compare order, checkout, and account counts with the source. Verify an existing order through the API using the restored database before switching traffic. Restrict the archive, destination, and restore logs.
 
+## Stripe Sandbox
+
+The simulator remains the default. To use Stripe-hosted Checkout, select a sandbox in the Stripe Dashboard and add these values to your local `.env`.
+
+```dotenv
+PAYMENT_PROVIDER=stripe_sandbox
+STRIPE_SECRET_KEY=sk_test_...
+STRIPE_WEBHOOK_SECRET=whsec_...
+```
+
+Use a Sandbox secret key from the Stripe Dashboard. For local development, run the Stripe CLI in the same sandbox and copy the signing secret printed by this listener into `STRIPE_WEBHOOK_SECRET`.
+
+```powershell
+stripe login
+stripe listen --events checkout.session.completed,checkout.session.expired --forward-to localhost:3001/api/payments/stripe/webhook
+```
+
+For a deployed test service, register the HTTPS webhook endpoint in the sandbox and use that endpoint's signing secret. Set `APP_ORIGIN` to the frontend origin so Stripe can return customers to the right checkout page. Run `npm run db:migrate` and restart the API. Hosted Checkout needs no publishable key in the React app.
+
+Place a card order and use Stripe's `4242 4242 4242 4242` approval card or `4000 0000 0000 0002` decline card with a future date and any three-digit CVC. The order joins the queue only when Stripe confirms payment. Stripe displays declines on its hosted page. Returning to OtlobAUC lets the customer resume or cancel an open payment session. Apple Pay and wallet checkout are unavailable in this Sandbox flow.
+
 ## Checks and remaining integration
 
 - Set `TEST_DATABASE_URL` to a disposable database and run `npm run test:api`. This verifies persistence across server restart, ownership, catalog CRUD, concurrent FIFO transitions, authenticated signed callbacks, and approval gating.
 - With a freshly seeded local API and Vite running, run `npm run test:backend-browser`. The test mutates the disposable database and checks a 375 px customer checkout against a separate 1440 px restaurant session. Run the standalone browser regressions with `VITE_USE_BACKEND` disabled and place screenshots outside the submitted evidence via `E2E_SCREENSHOT_DIR`.
-- The included payment adapter is simulated. `SIMULATED_PAYMENT_OUTCOME` accepts paid, failed and pending. Configure a provider before accepting live card or Apple Pay payments, and then verify provider reconciliation against its own records. The S10 ledger adapter must supply atomic debits for wallet payments. No second wallet balance is maintained.
+- The simulator accepts paid, failed and pending outcomes. Stripe is supported in Sandbox only. Production card and Apple Pay payments and full provider reconciliation remain separate work. The S10 ledger adapter must supply atomic debits for wallet payments. No second wallet balance is maintained.
 - The backend publishes queue events and exposes current estimates through periodic reads. S06 order edits and cancellations, S09 pickup validation, S14 notification delivery, and delivery metrics that depend on S07 remain integration work. Maps, AI and voice are still the Milestone 1 browser simulations. The advanced feature's final evidence remains separate from these subsystem checks.
 
 Local verification used Node.js 24.19.0, PostgreSQL 17 in a disposable Docker database, and Chromium. The 24 original demo tests passed. In the integrated browser check the mobile customer reloaded the paid order, and a desktop staff account marked the current order Ready. The customer view showed the updated position. A database backup restored to a separate database and the restored API returned order `ord-2022` at sequence 303 with its saved EGP 110 total.

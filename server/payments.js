@@ -15,6 +15,7 @@ import { enqueueOrder, readOrder } from './queue.js';
 /** Provide predictable card and Apple Pay outcomes for the local demonstration. */
 export function simulatedPayments(mode = 'paid') {
   return {
+    name: 'simulated',
     async charge(checkout) {
       if (mode === 'pending') return null;
       return { id: `simulated:${checkout.id}`, checkoutId: checkout.id, amount: checkout.total, outcome: mode };
@@ -39,7 +40,7 @@ function canonical(value) {
 }
 
 /** Persist an authorized checkout before doing anything at the payment boundary. */
-async function recordCheckout(client, account, input, wallet) {
+async function recordCheckout(client, account, input, { provider, wallet }) {
   const outletId = requiredText(input.outletId, 'outlet ID');
   const key = requiredText(input.idempotencyKey, 'idempotency key', 128);
   const method = input.paymentMethod;
@@ -67,10 +68,13 @@ async function recordCheckout(client, account, input, wallet) {
   const outlet = await readOutlet(client, outletId);
   const lines = snapshotCart(outlet, input.lines);
   const total = Math.round(linesTotal(lines) * 100);
+  if (provider.open && method !== 'wallet' && total === 0) {
+    throw new ApiError(400, 'EMPTY_PAYMENT', 'Stripe checkout requires a positive total.');
+  }
   const { rows: [checkout] } = await client.query(
-    `INSERT INTO checkouts(id,account_id,outlet_id,idempotency_key,input_hash,method,total,lines,state)
-     VALUES($1,$2,$3,$4,$5,$6,$7,$8,'pending') RETURNING *`,
-    [randomUUID(), account.id, outletId, key, fingerprint, method, total, JSON.stringify(lines)],
+    `INSERT INTO checkouts(id,account_id,outlet_id,idempotency_key,input_hash,method,total,lines,state,provider)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8,'pending',$9) RETURNING *`,
+    [randomUUID(), account.id, outletId, key, fingerprint, method, total, JSON.stringify(lines), provider.name],
   );
   return checkout;
 }
@@ -120,10 +124,43 @@ async function applyOutcome(db, checkout, event) {
 export async function processPaymentEvent(db, event) {
   const result = await transaction(db, async (client) => {
     const checkout = await lockCheckout(client, event.checkoutId);
-    if (checkout.method === 'wallet') throw new ApiError(409, 'PAYMENT_METHOD_MISMATCH', 'This checkout does not accept provider events.');
+    if (checkout.method === 'wallet' || checkout.provider !== 'simulated') {
+      throw new ApiError(409, 'PAYMENT_METHOD_MISMATCH', 'This checkout does not accept simulated payment events.');
+    }
     return applyOutcome(client, checkout, event);
   });
   return result;
+}
+
+/** Bind the Stripe session and apply its latest confirmed state under the existing checkout lock. */
+async function syncHostedCheckout(db, checkoutId, session) {
+  return transaction(db, async (client) => {
+    const checkout = await lockCheckout(client, checkoutId);
+    if (checkout.provider !== 'stripe_sandbox' || checkout.method === 'wallet' ||
+        checkout.id !== session.checkoutId || checkout.total !== session.amount ||
+        (checkout.provider_session_id && checkout.provider_session_id !== session.sessionId) ||
+        (checkout.provider_payment_id && session.paymentId && checkout.provider_payment_id !== session.paymentId)) {
+      throw new ApiError(409, 'STRIPE_SESSION_MISMATCH', 'Stripe returned a checkout that does not match this payment.');
+    }
+    const { rows: [bound] } = await client.query(
+      `UPDATE checkouts SET provider_session_id=$2, provider_payment_id=COALESCE(provider_payment_id, $3)
+       WHERE id=$1 RETURNING *`, [checkout.id, session.sessionId, session.paymentId],
+    );
+    if (!session.outcome) return { ...bound, checkoutUrl: bound.state === 'pending' ? session.url : null };
+    const event = {
+      id: `stripe:${session.sessionId}:${session.outcome}`, amount: session.amount, outcome: session.outcome,
+    };
+    return applyOutcome(client, bound, event);
+  });
+}
+
+/** Verify raw Stripe callbacks and reuse the same transition as server-side lookups. */
+export function stripeWebhookHandler(db, provider) {
+  return async (req, res) => {
+    const session = provider.verifyWebhook(req.body, req.get('Stripe-Signature'));
+    if (session) await syncHostedCheckout(db, session.checkoutId, session);
+    res.status(204).end();
+  };
 }
 
 /** Settle a pending checkout with a provider or the single S10 wallet ledger. */
@@ -139,6 +176,13 @@ async function settleCheckout(db, { provider, wallet }, checkout) {
       return applyOutcome(client, pending, event);
     });
   }
+  if (checkout.provider !== provider.name) {
+    throw new ApiError(503, 'PAYMENT_PROVIDER_UNAVAILABLE', 'This checkout needs its original payment provider.');
+  }
+  if (provider.open) {
+    const session = await provider.open(checkout);
+    return syncHostedCheckout(db, checkout.id, session);
+  }
   // Provider adapters must use the persisted checkout ID as their idempotency key.
   const event = await provider.charge(checkout);
   const result = event ? await processPaymentEvent(db, event) : checkout;
@@ -148,7 +192,9 @@ async function settleCheckout(db, { provider, wallet }, checkout) {
 /** Retry unfinished payment work and retain its pending state when the provider is unavailable. */
 export async function recoverPayments(db, services, log) {
   const { rows } = await db.query(
-    `SELECT * FROM checkouts WHERE state='pending' ORDER BY last_retry_at NULLS FIRST, created_at LIMIT 30`,
+    `SELECT * FROM checkouts WHERE state='pending' AND provider=$1
+     AND (provider='simulated' OR provider_session_id IS NOT NULL)
+     ORDER BY last_retry_at NULLS FIRST, created_at LIMIT 30`, [services.provider.name],
   );
   for (const checkout of rows) {
     const claim = await db.query(
@@ -158,16 +204,18 @@ export async function recoverPayments(db, services, log) {
     if (!claim.rowCount) continue;
     try {
       const confirmed = checkout.method !== 'wallet' && await services.provider.lookup?.(checkout);
-      if (confirmed) await processPaymentEvent(db, confirmed);
-      else await settleCheckout(db, services, checkout);
+      if (confirmed && services.provider.open) await syncHostedCheckout(db, checkout.id, confirmed);
+      else if (confirmed) await processPaymentEvent(db, confirmed);
+      else if (!services.provider.open) await settleCheckout(db, services, checkout);
     } catch (error) {
       log({ event: 'payment_recovery_failed', checkoutId: checkout.id, type: error.name });
     }
   }
   const refunds = await db.query(
-    `SELECT * FROM refunds WHERE state<>'paid' AND attempts<5
-     AND (last_attempt_at IS NULL OR last_attempt_at<now()-interval '1 minute')
-     ORDER BY updated_at LIMIT 30`,
+    `SELECT r.* FROM refunds r JOIN checkouts c ON c.id=r.checkout_id
+     WHERE c.provider=$1 AND r.state<>'paid' AND r.attempts<5
+     AND (r.last_attempt_at IS NULL OR r.last_attempt_at<now()-interval '1 minute')
+     ORDER BY r.updated_at LIMIT 30`, [services.provider.name],
   );
   for (const refund of refunds.rows) {
     try {
@@ -214,6 +262,7 @@ export function webhookHandler(db, secret) {
 /** Expose pending, failed and paid state to the owner with the documented order response. */
 async function checkoutResponse(db, req, res, checkout, created = false) {
   const payment = { id: checkout.id, state: checkout.state, amount: checkout.total / 100 };
+  if (checkout.checkoutUrl) payment.checkoutUrl = checkout.checkoutUrl;
   if (checkout.state === 'failed' && created) {
     return res.status(402).json({ payment, error: { code: 'PAYMENT_DECLINED', message: 'Payment was declined. Your cart is still available.' } });
   }
@@ -257,11 +306,19 @@ async function claimRefund(client, refundId) {
   if (claimed) await client.query(
     "INSERT INTO refund_attempts(refund_id,attempt,state) VALUES($1,$2,'started')", [refundId, claimed.attempts],
   );
-  return claimed;
+  if (!claimed) return null;
+  const { rows: [first] } = await client.query(
+    'SELECT min(started_at) AS first_attempt_at FROM refund_attempts WHERE refund_id=$1', [refundId],
+  );
+  return { ...claimed, first_attempt_at: first.first_attempt_at };
 }
 
 /** Lease a refund attempt before calling the provider with the durable refund ID as its idempotency key. */
 async function dispatchRefund(db, provider, refund) {
+  const { rows: [checkout] } = await db.query('SELECT * FROM checkouts WHERE id=$1', [refund.checkout_id]);
+  if (checkout.provider !== provider.name) {
+    throw new ApiError(503, 'PAYMENT_PROVIDER_UNAVAILABLE', 'This refund needs its original payment provider.');
+  }
   const claimed = await transaction(db, (client) => claimRefund(client, refund.id));
   if (!claimed) {
     const { rows: [current] } = await db.query('SELECT * FROM refunds WHERE id=$1', [refund.id]);
@@ -269,7 +326,7 @@ async function dispatchRefund(db, provider, refund) {
   }
   let result;
   try {
-    result = await provider.refund(claimed);
+    result = await provider.refund(claimed, checkout);
   } catch (error) {
     await db.query(
       "UPDATE refund_attempts SET state='unknown',finished_at=now() WHERE refund_id=$1 AND attempt=$2",
@@ -302,12 +359,21 @@ function refundInput(body) {
   return { amount, refundId };
 }
 
+/** Return the checkout only to its approved owner. */
+async function ownedCheckout(db, account, id) {
+  requireRole(account, 'customer');
+  const { rows: [checkout] } = await db.query('SELECT * FROM checkouts WHERE id=$1 AND account_id=$2',
+    [id, account.id]);
+  if (!checkout) throw new ApiError(404, 'CHECKOUT_NOT_FOUND', 'Checkout not found.');
+  return checkout;
+}
+
 /** Create checkout and admin financial operations against the selected payment adapter. */
 export function paymentRouter(db, services) {
   const router = Router();
   router.post('/orders', async (req, res) => {
     requireRole(req.account, 'customer');
-    const checkout = await transaction(db, (client) => recordCheckout(client, req.account, req.body ?? {}, services.wallet));
+    const checkout = await transaction(db, (client) => recordCheckout(client, req.account, req.body ?? {}, services));
     const result = await settleCheckout(db, services, checkout);
     await checkoutResponse(db, req, res, result, true);
   });
@@ -322,11 +388,22 @@ export function paymentRouter(db, services) {
     })) });
   });
   router.get('/checkouts/:id', async (req, res) => {
-    requireRole(req.account, 'customer');
-    const { rows: [checkout] } = await db.query('SELECT * FROM checkouts WHERE id=$1 AND account_id=$2',
-      [req.params.id, req.account.id]);
-    if (!checkout) throw new ApiError(404, 'CHECKOUT_NOT_FOUND', 'Checkout not found.');
-    await checkoutResponse(db, req, res, checkout);
+    const checkout = await ownedCheckout(db, req.account, req.params.id);
+    const provider = services.provider;
+    const session = checkout.state === 'pending' && checkout.provider === provider.name && provider.open
+      ? await provider.lookup(checkout) : null;
+    const result = session ? await syncHostedCheckout(db, checkout.id, session) : checkout;
+    await checkoutResponse(db, req, res, result);
+  });
+  router.post('/checkouts/:id/cancel', async (req, res) => {
+    const checkout = await ownedCheckout(db, req.account, req.params.id);
+    const provider = services.provider;
+    if (checkout.provider !== provider.name || !provider.cancel) {
+      throw new ApiError(409, 'CANCELLATION_UNAVAILABLE', 'This checkout cannot be canceled here.');
+    }
+    const session = checkout.state === 'pending' ? await provider.cancel(checkout) : null;
+    const result = session ? await syncHostedCheckout(db, checkout.id, session) : checkout;
+    await checkoutResponse(db, req, res, result);
   });
   router.get('/checkouts/:id/refunds', async (req, res) => {
     requireRole(req.account, 'customer');
