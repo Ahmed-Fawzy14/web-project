@@ -25,18 +25,39 @@ export function digest(value) {
  */
 export async function transaction(pool, run) {
   const client = await pool.connect();
+  const afterCommit = [];
+  client.afterCommit = (task) => afterCommit.push(task);
+  let result;
   try {
     await client.query('BEGIN');
-    const result = await run(client);
+    result = await run(client);
     await client.query('COMMIT');
-    return result;
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
   } finally {
+    delete client.afterCommit;
     client.release();
   }
+  // Provider calls (such as card refunds) run only once their reservation has committed.
+  for (const task of afterCommit) {
+    try {
+      await task();
+    } catch {
+      // A failed provider call stays pending in the database and is retried by recovery.
+    }
+  }
+  return result;
 }
+
+/** Queue work for after the surrounding transaction commits, or run it now outside one. */
+export async function afterCommit(client, task) {
+  if (client.afterCommit) client.afterCommit(task);
+  else await task();
+}
+
+/** The S06–S10 clock. Tests replace it to move time forward. */
+export const realClock = { now: () => new Date() };
 
 /** Run ordered migrations once, holding a database lock across concurrent starts. */
 export async function migrate(pool) {

@@ -6,6 +6,16 @@ import { requireRole } from './accounts.js';
 import { readOutlet, snapshotCart } from './catalog.js';
 import { ApiError, digest, requiredText, transaction } from './platform.js';
 import { enqueueOrder, readOrder } from './queue.js';
+import { creditRefund, earningsToReturn } from './wallet.js';
+
+/** Handlers for follow-up payments (S06 edit price increases, S07 delivery fees), keyed by checkout purpose. */
+export const purposeHandlers = {};
+let shared = {};
+
+/** Give follow-up payment handlers and refunds access to the app's services. */
+export function configurePurposes(services) {
+  shared = services;
+}
 
 /**
  * @typedef {{id: string, checkoutId: string, amount: number, outcome: 'paid'|'failed'}} PaymentEvent
@@ -52,7 +62,7 @@ async function recordCheckout(client, account, input, { provider, wallet }) {
   }
   const payload = canonical({ outletId, method, lines: input.lines });
   const fingerprint = digest(JSON.stringify(payload));
-  await client.query('SELECT id FROM accounts WHERE id=$1 FOR UPDATE', [account.id]);
+  await client.query('SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE', [account.id]);
   const { rows: [existing] } = await client.query(
     'SELECT * FROM checkouts WHERE account_id=$1 AND idempotency_key=$2', [account.id, key],
   );
@@ -61,7 +71,7 @@ async function recordCheckout(client, account, input, { provider, wallet }) {
     return existing;
   }
   const { rows: [pending] } = await client.query(
-    "SELECT * FROM checkouts WHERE account_id=$1 AND state='pending'", [account.id],
+    "SELECT * FROM checkouts WHERE account_id=$1 AND state='pending' AND purpose='order'", [account.id],
   );
   if (pending?.provider === provider.name && provider.open) {
     if (pending.input_hash === fingerprint) return pending;
@@ -87,8 +97,8 @@ async function recordCheckout(client, account, input, { provider, wallet }) {
 }
 
 /** Load the authoritative checkout while holding the lock used by all payment transitions. */
-async function lockCheckout(db, id) {
-  const { rows: [checkout] } = await db.query('SELECT * FROM checkouts WHERE id=$1 FOR UPDATE', [id]);
+export async function lockCheckout(db, id) {
+  const { rows: [checkout] } = await db.query('SELECT * FROM checkouts WHERE id=$1 FOR NO KEY UPDATE', [id]);
   if (!checkout) throw new ApiError(404, 'CHECKOUT_NOT_FOUND', 'Checkout not found.');
   return checkout;
 }
@@ -108,6 +118,11 @@ async function applyOutcome(db, checkout, event) {
     return checkout;
   }
   if (checkout.state === 'paid' || (checkout.state === 'failed' && event.outcome === 'failed')) return checkout;
+  if (checkout.purpose && checkout.purpose !== 'order') {
+    const { rows: [saved] } = await db.query('UPDATE checkouts SET state=$1 WHERE id=$2 RETURNING *', [event.outcome, checkout.id]);
+    await purposeHandlers[checkout.purpose]?.(db, saved, event.outcome, shared);
+    return saved;
+  }
   let orderId = null;
   if (event.outcome === 'paid') {
     const input = {
@@ -191,7 +206,7 @@ export function stripeWebhookHandler(db, provider) {
 }
 
 /** Settle a pending checkout with a provider or the single S10 wallet ledger. */
-async function settleCheckout(db, { provider, wallet }, checkout) {
+export async function settleCheckout(db, { provider, wallet }, checkout) {
   if (checkout.state !== 'pending') return checkout;
   if (checkout.method === 'wallet') {
     if (!wallet) return checkout;
@@ -346,7 +361,7 @@ async function claimRefund(client, refundId, stripe) {
 }
 
 /** Lease a refund attempt before calling the provider with the durable refund ID as its idempotency key. */
-async function dispatchRefund(db, provider, refund) {
+export async function dispatchRefund(db, provider, refund) {
   const { rows: [checkout] } = await db.query('SELECT * FROM checkouts WHERE id=$1', [refund.checkout_id]);
   if (checkout.provider !== provider.name) {
     throw new ApiError(503, 'PAYMENT_PROVIDER_UNAVAILABLE', 'This refund needs its original payment provider.');
@@ -458,9 +473,9 @@ export function paymentRouter(db, services) {
     const owner = await db.query('SELECT id FROM checkouts WHERE id=$1 AND account_id=$2', [req.params.id, req.account.id]);
     if (!owner.rowCount) throw new ApiError(404, 'CHECKOUT_NOT_FOUND', 'Checkout not found.');
     const { rows: refunds } = await db.query(
-      `SELECT id,state,amount,attempts,updated_at FROM refunds WHERE checkout_id=$1 ORDER BY updated_at DESC`, [req.params.id],
+      `SELECT id,state,amount,attempts,updated_at,destination FROM refunds WHERE checkout_id=$1 ORDER BY updated_at DESC`, [req.params.id],
     );
-    res.json({ refunds: refunds.map((refund) => ({ ...refund, amount: refund.amount / 100, destination: 'original' })) });
+    res.json({ refunds: refunds.map((refund) => ({ ...refund, amount: refund.amount / 100 })) });
   });
   router.post('/admin/checkouts/:id/refunds', async (req, res) => {
     requireRole(req.account, 'admin');
@@ -483,4 +498,66 @@ export function paymentRouter(db, services) {
     res.json({ checkouts, refunds, attempts });
   });
   return router;
+}
+
+/** Amount of a paid checkout that has not been refunded or reserved for refund yet. */
+export async function refundableAmount(client, checkout) {
+  if (checkout.state !== 'paid') return 0;
+  const { rows: [totals] } = await client.query(
+    `SELECT COALESCE(sum(amount),0)::int AS total FROM refunds WHERE checkout_id=$1
+     AND NOT ($2 AND state='failed' AND provider_reference IS NOT NULL)`,
+    [checkout.id, checkout.provider === 'stripe_sandbox'],
+  );
+  return checkout.total - totals.total;
+}
+
+/**
+ * Refund part of a paid checkout, exactly once per key. Wallet refunds settle immediately in the ledger;
+ * card refunds are reserved now and sent to the provider after the transaction commits.
+ * The caller holds the lock of the order the checkout belongs to.
+ */
+export async function refundCheckout(client, { checkout, amount, destination = 'original', key, orderId, note, at }) {
+  if (amount <= 0) return null;
+  const { rows: [existing] } = await client.query('SELECT * FROM refunds WHERE id=$1', [key]);
+  if (existing) return existing;
+  const remaining = await refundableAmount(client, checkout);
+  if (amount > remaining) throw new ApiError(409, 'REFUND_EXCEEDS_PAYMENT', 'Refund exceeds the remaining paid balance.');
+  const toWallet = destination === 'wallet' || checkout.method === 'wallet';
+  const { rows: [refund] } = await client.query(
+    `INSERT INTO refunds(id,checkout_id,amount,state,destination) VALUES($1,$2,$3,$4,$5) RETURNING *`,
+    [key, checkout.id, amount, toWallet ? 'paid' : 'pending', toWallet ? 'wallet' : 'original'],
+  );
+  if (toWallet) {
+    // Money a courier spent from earnings goes back to earnings; everything else becomes spend-only credit.
+    const toEarnings = checkout.method === 'wallet' ? Math.min(amount, await earningsToReturn(client, checkout.id)) : 0;
+    const base = { accountId: checkout.account_id, orderId, checkoutId: checkout.id, note, at };
+    if (toEarnings > 0) await creditRefund(client, { ...base, amount: toEarnings, bucket: 'earnings', key: `refund:${key}:earnings` });
+    if (amount - toEarnings > 0) await creditRefund(client, { ...base, amount: amount - toEarnings, key: `refund:${key}:credit` });
+  } else {
+    const { db, provider } = shared;
+    const send = () => dispatchRefund(db, provider, refund);
+    if (client.afterCommit) client.afterCommit(send);
+    else await send();
+  }
+  return refund;
+}
+
+/** Refund food money for an order across its order and edit payments, newest first. */
+export async function refundOrder(client, { order, amount, destination, keyPrefix, note, at }) {
+  let left = amount;
+  const { rows: checkouts } = await client.query(
+    `SELECT * FROM checkouts WHERE state='paid' AND ((purpose='order' AND order_id=$1) OR (purpose='order_edit' AND target_order_id=$1))
+     ORDER BY created_at DESC, id`, [order.id],
+  );
+  for (const checkout of checkouts) {
+    if (left <= 0) break;
+    const part = Math.min(left, await refundableAmount(client, checkout));
+    if (part <= 0) continue;
+    await refundCheckout(client, { checkout, amount: part, destination, key: `${keyPrefix}:${checkout.id}`, orderId: order.id, note, at });
+    left -= part;
+  }
+  if (left > 0) {
+    // Orders without a recorded payment (fictional seed data) are refunded as wallet credit.
+    await creditRefund(client, { accountId: order.customer_id, amount: left, orderId: order.id, key: `${keyPrefix}:uncovered`, note, at });
+  }
 }

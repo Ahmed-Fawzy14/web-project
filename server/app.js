@@ -3,9 +3,12 @@ import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { accountsRouter, identifyAccount, readAccount } from './accounts.js';
 import { catalogRouter, listOutlets } from './catalog.js';
-import { paymentRouter, simulatedPayments, stripeWebhookHandler, webhookHandler } from './payments.js';
-import { ApiError, errorResponse, requestLog, transaction } from './platform.js';
+import { deliveryRouter } from './delivery.js';
+import { orderEditsRouter } from './order-edits.js';
+import { configurePurposes, paymentRouter, simulatedPayments, stripeWebhookHandler, webhookHandler } from './payments.js';
+import { ApiError, errorResponse, realClock, requestLog, transaction } from './platform.js';
 import { queueRouter, readQueueView } from './queue.js';
+import { ledgerWallet, walletRouter } from './wallet.js';
 
 /** Permit the intended browser origin and reject untrusted origin writes. */
 function browserOrigin(origin) {
@@ -58,12 +61,14 @@ async function readWorkspace(client, account) {
 
 /** Wire domain handlers and operation-level rate limits to the server's configuration. */
 export function createApp(db, {
-  origin, paymentSecret, secureCookies = false, trustProxy = false, provider = simulatedPayments(), wallet,
-  staticDirectory, log = (event) => console.log(JSON.stringify(event)),
+  origin, paymentSecret, secureCookies = false, trustProxy = false, provider = simulatedPayments(), wallet = ledgerWallet(),
+  staticDirectory, log = (event) => console.log(JSON.stringify(event)), clock = realClock,
+  limits = { perMinute: 240, authPer15Minutes: 30 }, handoffLimit = { max: 10, windowMs: 10 * 60 * 1000 },
 }) {
   if (!provider.verifyWebhook && !paymentSecret) throw new Error('A payment webhook secret is required.');
   const app = express();
-  const services = { provider, wallet };
+  const services = { db, provider, wallet, clock, handoffLimit };
+  configurePurposes(services);
   app.disable('x-powered-by');
   app.set('trust proxy', trustProxy);
   app.use('/api', requestLog(log));
@@ -72,7 +77,7 @@ export function createApp(db, {
     next();
   });
   app.use('/api', rateLimit({
-    windowMs: 60000, limit: 240, standardHeaders: 'draft-8', legacyHeaders: false,
+    windowMs: 60000, limit: limits.perMinute, standardHeaders: 'draft-8', legacyHeaders: false,
     handler: () => { throw new ApiError(429, 'TOO_MANY_REQUESTS', 'Wait before trying again.'); },
   }));
   if (provider.verifyWebhook) {
@@ -92,11 +97,12 @@ export function createApp(db, {
   });
   app.use('/api', identifyAccount(db));
   const authLimit = rateLimit({
-    windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: 'draft-8', legacyHeaders: false,
+    windowMs: 15 * 60 * 1000, limit: limits.authPer15Minutes, standardHeaders: 'draft-8', legacyHeaders: false,
     handler: () => { throw new ApiError(429, 'TOO_MANY_REQUESTS', 'Wait before trying again.'); },
   });
   app.use('/api', accountsRouter(db, { secureCookies, authLimit }));
   app.use('/api', catalogRouter(db), queueRouter(db), paymentRouter(db, services));
+  app.use('/api', orderEditsRouter(db, services), deliveryRouter(db, services), walletRouter(db, services));
   app.get('/api/workspace', async (req, res) => {
     const view = await transaction(db, async (client) => {
       await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');

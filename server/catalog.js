@@ -104,7 +104,7 @@ function menuOptions(groups = [], price, prepMinutes) {
 
 /** Save a catalog item after serializing competing staff changes on its outlet. */
 async function saveItem(db, outletId, itemId, body) {
-  await db.query('SELECT id FROM outlets WHERE id=$1 FOR UPDATE', [outletId]);
+  await db.query('SELECT id FROM outlets WHERE id=$1 FOR NO KEY UPDATE', [outletId]);
   const { rows: [current] } = await db.query(
     'SELECT details FROM menu_items WHERE outlet_id=$1 AND id=$2 AND NOT archived', [outletId, itemId],
   );
@@ -152,7 +152,7 @@ export function catalogRouter(db) {
   router.delete('/outlets/:id/menu/:itemId', async (req, res) => {
     requireOutlet(req.account, req.params.id);
     const result = await transaction(db, async (client) => {
-      await client.query('SELECT id FROM outlets WHERE id=$1 FOR UPDATE', [req.params.id]);
+      await client.query('SELECT id FROM outlets WHERE id=$1 FOR NO KEY UPDATE', [req.params.id]);
       return client.query('UPDATE menu_items SET archived=true WHERE outlet_id=$1 AND id=$2 AND NOT archived',
         [req.params.id, req.params.itemId]);
     });

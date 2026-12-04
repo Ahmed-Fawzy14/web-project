@@ -94,7 +94,7 @@ export async function readQueueView(db, account) {
 /** Check outlet membership and move a kitchen order through a permitted transition. */
 async function transitionOrder(db, account, outletId, orderId, action) {
   requireOutlet(account, outletId);
-  await db.query('SELECT id FROM outlets WHERE id=$1 FOR UPDATE', [outletId]);
+  await db.query('SELECT id FROM outlets WHERE id=$1 FOR NO KEY UPDATE', [outletId]);
   const updated = action === 'ready'
     ? await db.query(
       `UPDATE orders SET status='ready', ready_at=clock_timestamp()
@@ -150,7 +150,7 @@ export function queueRouter(db) {
     const outletId = req.params.id;
     requireOutlet(req.account, outletId);
     const orderId = await transaction(db, async (client) => {
-      await client.query('SELECT id FROM outlets WHERE id=$1 FOR UPDATE', [outletId]);
+      await client.query('SELECT id FROM outlets WHERE id=$1 FOR NO KEY UPDATE', [outletId]);
       const outlet = await readOutlet(client, outletId);
       const lines = snapshotCart(outlet, req.body?.lines, true);
       const total = Math.round(linesTotal(lines) * 100);

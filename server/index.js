@@ -2,9 +2,10 @@
 import { resolve } from 'node:path';
 import pg from 'pg';
 import { createApp } from './app.js';
+import { runDeliveryMaintenance } from './delivery.js';
 import { createMailer, deliverAccountMail } from './mail.js';
 import { recoverPayments, simulatedPayments } from './payments.js';
-import { migrate } from './platform.js';
+import { migrate, realClock } from './platform.js';
 import { seed } from './seed.js';
 import { stripeSandboxPayments } from './stripe-checkout.js';
 
@@ -48,6 +49,7 @@ if (['migrate', 'seed'].includes(process.argv[2])) {
       await db.query('DELETE FROM account_tokens WHERE expires_at<=now()');
       await db.query("DELETE FROM email_outbox WHERE created_at<=now()-interval '30 minutes'");
       await deliverAccountMail(db, sendMail, log);
+      await runDeliveryMaintenance(db, { clock: realClock });
     } catch (error) {
       log({ event: 'maintenance_failed', type: error.name, code: error.code ?? null });
     } finally {
