@@ -87,6 +87,13 @@ async function logout() {
   return result;
 }
 
+/** Derive an outlet path from the signed-in staff member's scoped workspace. */
+function staffPath() {
+  const { users, session } = getState();
+  const user = users.find(({ id }) => id === session.userId);
+  return `/outlets/${encodeURIComponent(user?.outletId ?? '')}`;
+}
+
 export const backendCommands = {
   login: (email, password) => write('/auth/login', 'POST', { email, password }),
   logout,
@@ -96,6 +103,12 @@ export const backendCommands = {
   updateProfile: (values) => write('/account', 'PATCH', values),
   reviewApplication: (id, kind, decision, reason, applicationId) =>
     write(`/admin/applications/${encodeURIComponent(id)}/${kind}/review`, 'POST', { decision, reason, applicationId }),
+  saveMenuItem: (id, values) => id
+    ? write(`${staffPath()}/menu/${encodeURIComponent(id)}`, 'PATCH', values)
+    : write(`${staffPath()}/menu`, 'POST', values),
+  setItemAvailability: (id, available) => write(
+    `${staffPath()}/menu/${encodeURIComponent(id)}`, 'PATCH', { available },
+  ),
   setDemoControl: () => refreshWorkspace(),
 };
 

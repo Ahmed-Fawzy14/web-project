@@ -2,6 +2,7 @@
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { accountsRouter, identifyAccount, readAccount } from './accounts.js';
+import { catalogRouter, listOutlets } from './catalog.js';
 import { ApiError, errorResponse, requestLog, transaction } from './platform.js';
 
 /** Permit the intended browser origin and reject untrusted origin writes. */
@@ -29,7 +30,7 @@ function browserOrigin(origin) {
 
 /** Load the current UI's authorized view without handing it the demo's global records. */
 async function readWorkspace(client, account) {
-  const outlets = [];
+  const outlets = await listOutlets(client);
   const users = account ? [account] : [];
   if (account?.roles.includes('admin')) {
     const { rows } = await client.query(
@@ -74,6 +75,7 @@ export function createApp(db, {
     handler: () => { throw new ApiError(429, 'TOO_MANY_REQUESTS', 'Wait before trying again.'); },
   });
   app.use('/api', accountsRouter(db, { secureCookies, authLimit }));
+  app.use('/api', catalogRouter(db));
   app.get('/api/workspace', async (req, res) => {
     const view = await transaction(db, async (client) => {
       await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
