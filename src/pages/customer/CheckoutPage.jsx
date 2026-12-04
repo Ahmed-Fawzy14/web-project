@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ShoppingBag } from 'lucide-react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { CartSummary, QuantityStepper, WaitEstimate } from '../../components/orders';
 import { PaymentPanel } from '../../components/PaymentPanel';
 import { AsyncButton, EmptyState, ErrorAlert, Field, PageHeader, RadioCards, useCommand } from '../../components/ui';
@@ -9,18 +9,65 @@ import { lineKey, linesTotal, orderPrepMinutes, outletWaitMinutes, resolveLine }
 import { phoneError } from '../../domain/validation';
 import * as api from '../../store/api';
 import { useAppState, useCurrentUser } from '../../store/store';
+import { backendEnabled } from '../../store/mode';
+import { hostedCheckoutStatus, resumedPaymentMethod } from '../../store/backend-api';
 
 const FULFILMENT = [
   { value: 'pickup', label: 'Pick up' },
-  { value: 'delivery', label: 'Delivery' },
+  { value: 'delivery', label: 'Delivery', disabled: backendEnabled },
 ];
 
+/** Read Stripe's result on the server before navigating to a confirmed order. */
+function HostedCheckoutReturn({ id, returned }) {
+  const [result, setResult] = useState(null);
+  const [checking, setChecking] = useState(false);
+  useEffect(() => {
+    let active = true;
+    hostedCheckoutStatus(id).then((response) => { if (active) setResult(response); });
+    return () => { active = false; };
+  }, [id]);
+
+  if (result?.order) return <Navigate to={`/orders/${result.order.id}`} replace />;
+  const failed = result?.payment?.state === 'failed';
+  const url = result?.payment?.checkoutUrl;
+  const check = async (cancel = false) => {
+    setChecking(true);
+    setResult(await hostedCheckoutStatus(id, cancel));
+    setChecking(false);
+  };
+  return (
+    <>
+      <PageHeader title="Checkout" />
+      <section className="card p-3">
+        {result?.error && <ErrorAlert>{result.error}</ErrorAlert>}
+        <p role="status">{!result || checking ? 'Checking payment…' : failed ? 'Payment session closed. Your cart is still available.' :
+          returned === 'cancel' ? 'You left Stripe Checkout. You can resume it or cancel this payment.' :
+          'Your payment has not been confirmed yet.'}</p>
+        <div className="d-flex flex-wrap gap-2">
+          {failed && <Link className="btn btn-primary" to="/checkout" replace>Return to cart</Link>}
+          {url && <a className="btn btn-primary" href={url}>Resume payment</a>}
+          {result?.payment?.state === 'pending' && <AsyncButton variant="outline-secondary" pending={checking} onClick={() => check(true)}>Cancel payment</AsyncButton>}
+          {result && !failed && <AsyncButton variant="outline-secondary" pending={checking} onClick={() => check()}>Check status</AsyncButton>}
+        </div>
+      </section>
+    </>
+  );
+}
+
 export default function CheckoutPage() {
+  const [query] = useSearchParams();
+  const checkoutId = query.get('checkout');
+  return backendEnabled && checkoutId
+    ? <HostedCheckoutReturn key={checkoutId} id={checkoutId} returned={query.get('returned')} />
+    : <CheckoutForm />;
+}
+
+function CheckoutForm() {
   const { cart, outlets, orders, now } = useAppState();
   const user = useCurrentUser();
   const navigate = useNavigate();
   const [fulfilment, setFulfilment] = useState('pickup');
-  const [method, setMethod] = useState('card');
+  const [method, setMethod] = useState(() => backendEnabled ? resumedPaymentMethod(cart, user.id) : 'card');
   const [phone, setPhone] = useState(user.phone);
   const [phoneProblem, setPhoneProblem] = useState(null);
   const { run, pending, error } = useCommand(api.placeOrder, { delay: 600 });
@@ -34,19 +81,27 @@ export default function CheckoutPage() {
   }
 
   const outlet = outlets.find((o) => o.id === cart.outletId);
-  const lines = cart.lines.map((line) => ({ raw: line, ...resolveLine(outlet, line) }));
+  const lines = cart.lines.map((line) => ({
+    raw: line, name: line.itemId, qty: line.qty, unitPrice: 0, prepMinutes: 0, ...resolveLine(outlet, line),
+  }));
   const unavailable = lines.filter((l) => !l.available);
   const total = linesTotal(lines);
-  const wait = Math.ceil(outletWaitMinutes(outlet.id, orders, now) + orderPrepMinutes(lines));
+  const wait = Math.ceil((outlet.waitMinutes ?? outletWaitMinutes(outlet.id, orders, now)) + orderPrepMinutes(lines));
 
   const submit = async (event) => {
     event.preventDefault();
     const problem = phoneError(phone);
     setPhoneProblem(problem);
     if (problem) return;
+    if (phone !== user.phone) {
+      const update = await api.updateProfile({ name: user.name, phone });
+      if (!update.ok) {
+        setPhoneProblem(update.error);
+        return;
+      }
+    }
     const result = await run({ method, wantsDelivery: fulfilment === 'delivery' });
     if (result.ok) {
-      api.updateProfile({ name: user.name, phone });
       navigate(fulfilment === 'delivery' ? `/orders/${result.orderId}/delivery` : `/orders/${result.orderId}`, { replace: true });
     }
   };
@@ -77,7 +132,8 @@ export default function CheckoutPage() {
             <h2 className="h5">How would you like to get it?</h2>
             <RadioCards legend="Pickup or delivery" name="fulfilment" value={fulfilment} options={FULFILMENT} onChange={setFulfilment} />
             <p className="small text-body-secondary mb-0">
-              {fulfilment === 'pickup'
+              {backendEnabled ? `Pickup is available from ${outlet.name} at ${outlet.location}. Delivery is currently unavailable.`
+                : fulfilment === 'pickup'
                 ? `Collect from ${outlet.name} at ${outlet.location} and show your QR code.`
                 : 'After paying for food you join the queue right away, then set your location and offer a separate delivery fee.'}
             </p>

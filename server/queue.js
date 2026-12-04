@@ -5,8 +5,10 @@ import { hasRole, requireOutlet, requireRole } from './accounts.js';
 import { readOutlet, snapshotCart } from './catalog.js';
 import { ApiError, transaction } from './platform.js';
 
-const orderRows = `SELECT o.*, a.name AS customer_name, COALESCE((SELECT jsonb_agg(snapshot ORDER BY line_number)
-  FROM order_items WHERE order_id=o.id), '[]') AS lines FROM orders o LEFT JOIN accounts a ON a.id=o.customer_id`;
+const orderRows = `SELECT o.*, a.name AS customer_name, c.provider AS payment_provider,
+  COALESCE((SELECT jsonb_agg(snapshot ORDER BY line_number)
+  FROM order_items WHERE order_id=o.id), '[]') AS lines FROM orders o
+  LEFT JOIN accounts a ON a.id=o.customer_id LEFT JOIN checkouts c ON c.order_id=o.id`;
 
 /** Convert private database rows to the existing order view model. */
 function formatOrder(row) {
@@ -14,7 +16,9 @@ function formatOrder(row) {
     id: row.id, outletId: row.outlet_id, customerId: row.customer_id, seq: row.seq,
     source: row.source === 'walk-in' ? 'walk_in' : 'app', status: row.status,
     customerName: row.customer_name ?? 'Walk-in customer', total: row.total / 100, lines: row.lines,
-    payment: row.customer_id ? { method: row.payment_method, amount: row.total / 100 } : null,
+    payment: row.customer_id ? {
+      method: row.payment_method, amount: row.total / 100, provider: row.payment_provider ?? 'simulated',
+    } : null,
     placedAt: row.created_at.getTime(), prepStartedAt: row.started_at?.getTime() ?? null,
     readyAt: row.ready_at?.getTime() ?? null, collectedAt: row.collected_at?.getTime() ?? null,
     destination: 'pickup', delivery: null,

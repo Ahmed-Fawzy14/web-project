@@ -24,13 +24,14 @@ async function request(path, method = 'GET', body) {
 }
 
 /** Store only the current server view, retaining the local cart for the same account. */
-function applyWorkspace({ user, users, orders, outlets, transactions }) {
+function applyWorkspace({ user, users, orders, outlets, transactions, paymentProvider }) {
   const previous = getState();
   const sameAccount = previous.session.userId === (user?.id ?? null);
   const activeRole = sameAccount && user?.roles.includes(previous.session.activeRole)
     ? previous.session.activeRole : user?.roles[0] ?? null;
   setState({
     ...previous, users, orders, outlets, transactions, now: Date.now(),
+    paymentProvider: paymentProvider ?? previous.paymentProvider,
     session: { userId: user?.id ?? null, activeRole },
     cart: sameAccount ? previous.cart : readSavedCart(user?.id),
     demo: { ...previous.demo, outletsMode: 'normal' },
@@ -76,6 +77,118 @@ function multipart(values) {
   return form;
 }
 
+/** Derive an outlet path from the signed-in staff member's scoped workspace. */
+function staffPath() {
+  const { users, session } = getState();
+  const user = users.find(({ id }) => id === session.userId);
+  return `/outlets/${encodeURIComponent(user?.outletId ?? '')}`;
+}
+
+/** Keep the same checkout key across network errors and an interrupted browser session. */
+function checkoutKey(accountId, payload) {
+  const key = crypto.randomUUID();
+  try {
+    const pending = JSON.parse(sessionStorage.getItem('otlobauc.checkout') ?? '[]');
+    const intents = Array.isArray(pending) ? pending : [];
+    const existing = intents.find((intent) => intent.accountId === accountId && intent.payload === payload);
+    if (existing) return existing;
+    const intent = { accountId, payload, key };
+    sessionStorage.setItem('otlobauc.checkout', JSON.stringify([...intents, intent]));
+  } catch {
+    // The request can still succeed without browser storage.
+  }
+  return { accountId, payload, key };
+}
+
+/** Restore the selected method for an unresolved checkout after a reload. */
+export function resumedPaymentMethod(cart, accountId) {
+  try {
+    const records = JSON.parse(sessionStorage.getItem('otlobauc.checkout') ?? '[]');
+    for (const record of records) {
+      if (record.accountId !== accountId) continue;
+      const input = JSON.parse(record.payload);
+      if (input.outletId === cart.outletId && JSON.stringify(input.lines) === JSON.stringify(cart.lines)) {
+        return input.paymentMethod;
+      }
+    }
+  } catch {
+    // A fresh checkout can use the default method when storage is unavailable.
+  }
+  return 'card';
+}
+
+/** Update only the storage record that matches the current request. */
+function saveCheckoutResult(intent, result) {
+  try {
+    const pending = JSON.parse(sessionStorage.getItem('otlobauc.checkout') ?? '[]');
+    if (!Array.isArray(pending)) return;
+    const terminal = ['paid', 'failed'].includes(result.payment?.state) || result.status === 400;
+    const updated = pending.flatMap((record) => {
+      if (record.key !== intent.key) return [record];
+      return terminal ? [] : [{
+        ...record, resetCart: intent.resetCart, checkoutId: result.payment?.id ?? intent.checkoutId,
+      }];
+    });
+    sessionStorage.setItem('otlobauc.checkout', JSON.stringify(updated));
+  } catch {
+    // The in-flight operation still uses this generated key.
+  }
+}
+
+/** Use the existing checkout command shape and clear the cart only on confirmed payment. */
+async function placeCheckout(outletId, lines, method, resetCart) {
+  const { session } = getState();
+  const input = { outletId, lines, paymentMethod: method };
+  const intent = checkoutKey(session.userId, JSON.stringify(input));
+  const result = intent.checkoutId ? await request(`/checkouts/${intent.checkoutId}`) :
+    await write('/orders', 'POST', { ...input, idempotencyKey: intent.key });
+  if (result.code === 'PAYMENT_PENDING' && result.payment?.id) {
+    saveCheckoutResult(intent, { status: 400 });
+    window.location.hash = `/checkout?checkout=${encodeURIComponent(result.payment.id)}&returned=cancel`;
+    return { ok: false };
+  }
+  saveCheckoutResult({ ...intent, resetCart }, result);
+  if (result.ok && result.payment?.checkoutUrl) {
+    window.location.assign(result.payment.checkoutUrl);
+    return { ok: false };
+  }
+  if (result.payment?.state === 'pending') return { ok: false, error: 'Payment is pending. Submit the same cart to check its status.' };
+  if (result.payment?.state === 'failed') return { ok: false, error: 'Payment was declined. Your cart is still available.' };
+  if (!result.ok) return result;
+  await refreshWorkspace();
+  const current = getState();
+  const sameCart = current.cart.outletId === outletId && current.cart.lines === lines;
+  if (resetCart && sameCart && current.session.userId === session.userId) setState({ ...current, cart: emptyCart });
+  return { ok: true, orderId: result.order.id };
+}
+
+/** Confirm a hosted return through the authenticated API and clear only the cart that was paid. */
+export async function hostedCheckoutStatus(id, cancel = false) {
+  const { session } = getState();
+  const path = `/checkouts/${encodeURIComponent(id)}`;
+  const result = await (cancel ? request(`${path}/cancel`, 'POST') : request(path));
+  if (!result.ok || !['paid', 'failed'].includes(result.payment?.state)) return result;
+  try {
+    const records = JSON.parse(sessionStorage.getItem('otlobauc.checkout') ?? '[]');
+    const intent = records.find((record) => record.checkoutId === id && record.accountId === session.userId);
+    if (intent) {
+      saveCheckoutResult(intent, result);
+      if (result.payment.state === 'paid' && intent.resetCart) {
+        const current = getState();
+        const input = JSON.parse(intent.payload);
+        if (current.session.userId === session.userId && current.cart.outletId === input.outletId &&
+            JSON.stringify(current.cart.lines) === JSON.stringify(input.lines)) {
+          setState({ ...current, cart: emptyCart });
+        }
+      }
+    }
+  } catch {
+    // The order still appears even if this browser has no saved checkout intent.
+  }
+  if (result.payment.state === 'paid') await refreshWorkspace();
+  return result;
+}
+
 /** Clear account state immediately after the server revokes the session. */
 async function logout() {
   const result = await request('/auth/logout', 'POST');
@@ -87,13 +200,6 @@ async function logout() {
   return result;
 }
 
-/** Derive an outlet path from the signed-in staff member's scoped workspace. */
-function staffPath() {
-  const { users, session } = getState();
-  const user = users.find(({ id }) => id === session.userId);
-  return `/outlets/${encodeURIComponent(user?.outletId ?? '')}`;
-}
-
 export const backendCommands = {
   login: (email, password) => write('/auth/login', 'POST', { email, password }),
   logout,
@@ -103,6 +209,13 @@ export const backendCommands = {
   updateProfile: (values) => write('/account', 'PATCH', values),
   reviewApplication: (id, kind, decision, reason, applicationId) =>
     write(`/admin/applications/${encodeURIComponent(id)}/${kind}/review`, 'POST', { decision, reason, applicationId }),
+  placeOrder({ method }) {
+    const { cart } = getState();
+    return placeCheckout(cart.outletId, cart.lines, method, true);
+  },
+  placeAssistantOrder(draft, method) {
+    return placeCheckout(draft.outletId, draft.lines, method, false);
+  },
   markOrderReady: (id) => write(`${staffPath()}/queue/${encodeURIComponent(id)}/ready`, 'POST'),
   collectWalkIn: (id) => write(`${staffPath()}/queue/${encodeURIComponent(id)}/collected`, 'POST'),
   addWalkIn: (lines) => write(`${staffPath()}/walk-ins`, 'POST', { lines }),
