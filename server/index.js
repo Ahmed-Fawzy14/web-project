@@ -4,6 +4,7 @@ import pg from 'pg';
 import { createApp } from './app.js';
 import { createMailer, deliverAccountMail } from './mail.js';
 import { migrate } from './platform.js';
+import { seed } from './seed.js';
 
 const { DATABASE_URL, PORT = '3001', APP_ORIGIN = 'http://localhost:5173', NODE_ENV, TRUST_PROXY_HOPS, SERVE_FRONTEND, SMTP_URL, SMTP_FROM } = process.env;
 if (!DATABASE_URL) throw new Error('Set DATABASE_URL before running the backend.');
@@ -11,9 +12,10 @@ const db = new pg.Pool({ connectionString: DATABASE_URL, connectionTimeoutMillis
 const log = (value) => console.log(JSON.stringify(value));
 db.on('error', (error) => log({ event: 'database_pool_error', type: error.name, code: error.code ?? null }));
 
-if (process.argv[2] === 'migrate') {
+if (['migrate', 'seed'].includes(process.argv[2])) {
   try {
     await migrate(db);
+    if (process.argv[2] === 'seed') await seed(db);
   } finally {
     await db.end();
   }

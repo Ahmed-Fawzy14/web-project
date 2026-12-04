@@ -103,6 +103,9 @@ export const backendCommands = {
   updateProfile: (values) => write('/account', 'PATCH', values),
   reviewApplication: (id, kind, decision, reason, applicationId) =>
     write(`/admin/applications/${encodeURIComponent(id)}/${kind}/review`, 'POST', { decision, reason, applicationId }),
+  markOrderReady: (id) => write(`${staffPath()}/queue/${encodeURIComponent(id)}/ready`, 'POST'),
+  collectWalkIn: (id) => write(`${staffPath()}/queue/${encodeURIComponent(id)}/collected`, 'POST'),
+  addWalkIn: (lines) => write(`${staffPath()}/walk-ins`, 'POST', { lines }),
   saveMenuItem: (id, values) => id
     ? write(`${staffPath()}/menu/${encodeURIComponent(id)}`, 'PATCH', values)
     : write(`${staffPath()}/menu`, 'POST', values),
