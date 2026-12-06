@@ -1,10 +1,13 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Camera } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { useAppState } from '../store/store';
 import { AsyncButton, ErrorAlert, Field, SimulatedBadge, SuccessAlert, useCommand } from './ui';
+import { getHandoffCode } from '../store/backend-api';
+import { backendEnabled } from '../store/mode';
 
 export function QRDisplay({ title, token, hint }) {
+  if (!token) return <p className="small text-body-secondary mb-0">Your handoff code will appear here when available.</p>;
   return (
     <div className="text-center">
       <h3 className="h6">{title}</h3>
@@ -15,6 +18,24 @@ export function QRDisplay({ title, token, hint }) {
       {hint && <p className="small text-body-secondary mb-0">{hint}</p>}
     </div>
   );
+}
+
+export function HandoffCodeDisplay({ orderId, stage, title, hint }) {
+  const [code, setCode] = useState(null);
+  const [error, setError] = useState(null);
+  useEffect(() => {
+    let mounted = true;
+    getHandoffCode(orderId, stage).then((result) => {
+      if (!mounted) return;
+      if (result.ok) setCode(result);
+      else setError(result.error);
+    });
+    return () => { mounted = false; };
+  }, [orderId, stage]);
+  if (error) return <ErrorAlert>{error}</ErrorAlert>;
+  if (!code) return <p role="status">Loading handoff code…</p>;
+  return <><QRDisplay title={title} token={code.code} hint={hint} />
+    <p className="small text-center mt-2 mb-0">Short code: <strong className="font-monospace">{code.shortCode}</strong></p></>;
 }
 
 /**
@@ -41,14 +62,14 @@ export function QRScanner({ title, onScan, testTokens = [], successText }) {
   const openCamera = () => setCameraNote(
     demo.camera === 'denied'
       ? { tone: 'danger', text: 'Camera access is unavailable. Enter the code from the customer’s screen instead.' }
-      : { tone: 'info', text: 'Camera scanning is simulated in this demo. Enter the code or use a demo code below.' },
+      : { tone: 'info', text: backendEnabled ? 'Enter the code shown on the other person’s screen.' : 'Camera scanning is simulated in this demo. Enter the code or use a demo code below.' },
   );
 
   return (
     <form onSubmit={submit} noValidate>
       <div className="d-flex justify-content-between align-items-center gap-2 mb-2">
         <h3 className="h6 mb-0">{title}</h3>
-        <SimulatedBadge>Simulated scan</SimulatedBadge>
+        {!backendEnabled && <SimulatedBadge>Simulated scan</SimulatedBadge>}
       </div>
       <button type="button" className="btn btn-outline-primary btn-sm mb-3 d-inline-flex align-items-center gap-1" onClick={openCamera}>
         <Camera size={14} aria-hidden="true" /> Open camera

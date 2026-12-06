@@ -6,6 +6,7 @@ import { money } from '../../domain/format';
 import { roundMoney, walletBalance } from '../../domain/orders';
 import * as api from '../../store/api';
 import { useAppState, useCurrentUser } from '../../store/store';
+import { backendEnabled } from '../../store/mode';
 
 function WithdrawForm({ balance }) {
   const [amount, setAmount] = useState('');
@@ -19,6 +20,7 @@ function WithdrawForm({ balance }) {
     const value = Number(amount);
     let nextProblem = null;
     if (amount === '' || !(value > 0)) nextProblem = 'Enter an amount above zero.';
+    else if (backendEnabled && value < 50) nextProblem = 'The minimum withdrawal is EGP 50.';
     else if (value > balance) nextProblem = 'You cannot withdraw more than your balance.';
     setProblem(nextProblem);
     if (nextProblem) return;
@@ -33,7 +35,7 @@ function WithdrawForm({ balance }) {
     <form className="card p-3" onSubmit={submit} noValidate>
       <div className="d-flex justify-content-between align-items-center mb-2">
         <h2 className="h5 mb-0">Request withdrawal</h2>
-        <SimulatedBadge>Simulated</SimulatedBadge>
+        {!backendEnabled && <SimulatedBadge>Simulated</SimulatedBadge>}
       </div>
       <Field label="Amount (EGP)" error={problem}>
         <input type="number" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />
@@ -55,7 +57,7 @@ export default function WalletPage() {
 
   return (
     <>
-      <PageHeader title="Wallet" subtitle="Credit, refunds, payments and earnings. Balances are simulated." />
+      <PageHeader title="Wallet" subtitle={backendEnabled ? 'Credit, refunds, payments and earnings.' : 'Credit, refunds, payments and earnings. Balances are simulated.'} />
       <div className="row g-3 mb-4">
         <div className="col-sm-6 col-lg-4"><Stat label="Available balance" value={money(balance)} /></div>
         {isCourier && <div className="col-sm-6 col-lg-4"><Stat label="Total earned" value={money(earnings)} hint="After the 5% platform commission" /></div>}

@@ -4,6 +4,7 @@ export const ORDER_STATUS = {
   READY: 'ready',
   COLLECTED: 'collected',
   CANCELLED: 'cancelled',
+  NOT_COLLECTED: 'not_collected',
 };
 
 export const DELIVERY_STATUS = {
@@ -13,6 +14,13 @@ export const DELIVERY_STATUS = {
   DELIVERED: 'delivered',
   CANCELLED: 'cancelled',
   COURIER_CANCELLED: 'courier_cancelled',
+  NO_SHOW_PENDING: 'no_show_pending',
+  MEETING: 'meeting',
+  NO_SHOW: 'no_show',
+  PROBLEM: 'problem',
+  RESOLVED: 'resolved',
+  EXPIRED: 'expired',
+  CLOSED: 'closed',
 };
 
 export const MAX_QUANTITY = 10;
@@ -110,6 +118,7 @@ const STATUS_BADGES = {
   ready: { label: 'Ready', tone: 'success' },
   collected: { label: 'Collected', tone: 'success' },
   cancelled: { label: 'Cancelled', tone: 'danger' },
+  not_collected: { label: 'Not collected', tone: 'warning' },
 };
 export const orderBadge = (order) => STATUS_BADGES[order.status];
 
@@ -120,6 +129,13 @@ const DELIVERY_BADGES = {
   delivered: { label: 'Delivered', tone: 'success' },
   cancelled: { label: 'Delivery cancelled', tone: 'danger' },
   courier_cancelled: { label: 'Courier cancelled', tone: 'danger' },
+  no_show_pending: { label: 'No-show check', tone: 'warning' },
+  meeting: { label: 'Meeting courier', tone: 'primary' },
+  no_show: { label: 'No-show recorded', tone: 'warning' },
+  problem: { label: 'Problem under review', tone: 'warning' },
+  resolved: { label: 'Problem resolved', tone: 'success' },
+  expired: { label: 'Request expired', tone: 'secondary' },
+  closed: { label: 'Delivery closed', tone: 'secondary' },
 };
 export const deliveryBadge = (delivery) => DELIVERY_BADGES[delivery.status];
 
@@ -127,11 +143,13 @@ export const destinationLabel = ({ address }) =>
   `${address.buildingName}, floor ${address.floor}, ${address.room}`;
 
 export const hasActiveDelivery = (order) =>
-  [DELIVERY_STATUS.OPEN, DELIVERY_STATUS.ASSIGNED, DELIVERY_STATUS.PICKED_UP, DELIVERY_STATUS.COURIER_CANCELLED]
+  [DELIVERY_STATUS.OPEN, DELIVERY_STATUS.ASSIGNED, DELIVERY_STATUS.PICKED_UP, DELIVERY_STATUS.COURIER_CANCELLED,
+    DELIVERY_STATUS.NO_SHOW_PENDING, DELIVERY_STATUS.MEETING, DELIVERY_STATUS.PROBLEM]
     .includes(order.delivery?.status);
 
 export const hasAssignedCourier = (order) =>
-  [DELIVERY_STATUS.ASSIGNED, DELIVERY_STATUS.PICKED_UP].includes(order.delivery?.status);
+  [DELIVERY_STATUS.ASSIGNED, DELIVERY_STATUS.PICKED_UP, DELIVERY_STATUS.NO_SHOW_PENDING,
+    DELIVERY_STATUS.MEETING, DELIVERY_STATUS.PROBLEM].includes(order.delivery?.status);
 
 export const courierActiveJob = (orders, courierId) =>
   orders.find((o) => o.delivery?.courierId === courierId && hasAssignedCourier(o));

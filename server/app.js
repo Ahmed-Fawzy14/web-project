@@ -9,6 +9,13 @@ import { configurePurposes, paymentRouter, simulatedPayments, stripeWebhookHandl
 import { ApiError, errorResponse, realClock, requestLog, transaction } from './platform.js';
 import { queueRouter, readQueueView } from './queue.js';
 import { ledgerWallet, walletRouter } from './wallet.js';
+import { courierReliability, reliabilityRouter } from './reliability.js';
+import { supportRouter, readSupportCases } from './support.js';
+import { notificationsRouter, readNotifications } from './notifications.js';
+import { readOperationalWorkspace } from './workspace-operations.js';
+import { adminOverviewRouter } from './admin-overview.js';
+import { assistantRouter } from './assistant.js';
+import { auditSensitiveFailures } from './audit.js';
 
 /** Permit the intended browser origin and reject untrusted origin writes. */
 function browserOrigin(origin) {
@@ -50,24 +57,37 @@ async function readWorkspace(client, account) {
       amount: order.total, walletDelta: 0, at: order.placedAt,
       state: order.payment.provider === 'stripe_sandbox' ? 'sandbox' : 'simulated', note: 'Food order',
     }));
+  const operations = await readOperationalWorkspace(client, account, queue.orders);
+  for (const person of operations.users) {
+    const existing = users.find(({ id }) => id === person.id);
+    if (existing) Object.assign(existing, person);
+    else users.push(person);
+  }
+  if (account?.roles.includes('courier')) {
+    users[0].courierStats = await courierReliability(client, account.id);
+  }
   const result = {
-    user: account ?? null, users, orders: queue.orders, transactions,
+    user: account ?? null, users, orders: operations.orders,
+    transactions: [...transactions, ...operations.transactions],
     outlets: outlets.map((outlet) => ({
       ...outlet, waitMinutes: queue.waits[outlet.id] ?? 0, queueCount: queue.counts[outlet.id] ?? 0,
     })),
   };
+  result.supportCases = await readSupportCases(client, account);
+  result.notifications = await readNotifications(client, account);
   return result;
 }
 
 /** Wire domain handlers and operation-level rate limits to the server's configuration. */
 export function createApp(db, {
   origin, paymentSecret, secureCookies = false, trustProxy = false, provider = simulatedPayments(), wallet = ledgerWallet(),
+  supportAI = null,
   staticDirectory, log = (event) => console.log(JSON.stringify(event)), clock = realClock,
   limits = { perMinute: 240, authPer15Minutes: 30 }, handoffLimit = { max: 10, windowMs: 10 * 60 * 1000 },
 }) {
   if (!provider.verifyWebhook && !paymentSecret) throw new Error('A payment webhook secret is required.');
   const app = express();
-  const services = { db, provider, wallet, clock, handoffLimit };
+  const services = { db, provider, wallet, clock, handoffLimit, supportAI };
   configurePurposes(services);
   app.disable('x-powered-by');
   app.set('trust proxy', trustProxy);
@@ -103,6 +123,8 @@ export function createApp(db, {
   app.use('/api', accountsRouter(db, { secureCookies, authLimit }));
   app.use('/api', catalogRouter(db), queueRouter(db), paymentRouter(db, services));
   app.use('/api', orderEditsRouter(db, services), deliveryRouter(db, services), walletRouter(db, services));
+  app.use('/api', reliabilityRouter(db, services), supportRouter(db, services), adminOverviewRouter(db),
+    assistantRouter(db, { clock, readWorkspace }), notificationsRouter(db));
   app.get('/api/workspace', async (req, res) => {
     const view = await transaction(db, async (client) => {
       await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
@@ -112,6 +134,7 @@ export function createApp(db, {
   });
   app.use('/api', () => { throw new ApiError(404, 'NOT_FOUND', 'API route not found.'); });
   if (staticDirectory) app.use(express.static(staticDirectory));
+  app.use(auditSensitiveFailures(db));
   app.use(errorResponse(log));
   return app;
 }

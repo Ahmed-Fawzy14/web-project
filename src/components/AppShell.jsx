@@ -215,7 +215,9 @@ export function AppShell() {
         <Outlet />
       </main>
       <footer className="border-top py-3 text-center small text-body-secondary">
-        Milestone 1 demo. All people, outlets, prices and orders are fictional, and external services are simulated.
+        {backendEnabled
+          ? 'Campus demo accounts and outlets are fictional. Payment and external services depend on server configuration.'
+          : 'Milestone 1 demo. All people, outlets, prices and orders are fictional, and external services are simulated.'}
       </footer>
     </div>
   );

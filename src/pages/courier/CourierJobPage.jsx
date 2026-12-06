@@ -1,14 +1,16 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { CampusMap } from '../../components/CampusMap';
 import { CallButton } from '../../components/orders';
-import { QRDisplay, QRScanner } from '../../components/QRHandoffPanel';
+import { HandoffCodeDisplay, QRDisplay, QRScanner } from '../../components/QRHandoffPanel';
 import { AsyncButton, ErrorAlert, Field, PageHeader, SuccessAlert, useCommand } from '../../components/ui';
 import { getBuilding } from '../../data/campus';
 import { money, orderNumber } from '../../domain/format';
 import { courierActiveJob, courierEarning, DELIVERY_STATUS, ORDER_STATUS } from '../../domain/orders';
 import { feeError } from '../../domain/validation';
 import * as api from '../../store/api';
+import { backendEnabled } from '../../store/mode';
+import { shareCourierLocation } from '../../store/backend-api';
 import { useAppState, useCurrentUser } from '../../store/store';
 import NotFound from '../shared/NotFound';
 import { JobCard } from './JobCard';
@@ -17,6 +19,7 @@ function OpenJobActions({ order, busy }) {
   const [counter, setCounter] = useState('');
   const [counterError, setCounterError] = useState(null);
   const [sent, setSent] = useState(false);
+  const [accepted, setAccepted] = useState(false);
   const accept = useCommand(api.acceptJob);
   const offer = useCommand(api.submitCounteroffer);
 
@@ -31,7 +34,11 @@ function OpenJobActions({ order, busy }) {
   return (
     <div className="card p-3 d-grid gap-3">
       {busy && <ErrorAlert>Finish your active delivery before taking another job.</ErrorAlert>}
-      <AsyncButton pending={accept.pending} disabled={busy} onClick={() => accept.run(order.id)}>Accept {money(order.delivery.fee)}</AsyncButton>
+      <AsyncButton pending={accept.pending} disabled={busy} onClick={async () => {
+        const result = await accept.run(order.id);
+        if (result.ok) setAccepted(true);
+      }}>{backendEnabled ? 'Offer to deliver for ' : 'Accept '}{money(order.delivery.fee)}</AsyncButton>
+      {backendEnabled && accepted && <SuccessAlert>Offer sent. The customer will confirm and pay before you are assigned.</SuccessAlert>}
       {accept.error && <ErrorAlert>{accept.error}</ErrorAlert>}
       <form onSubmit={submitCounter} noValidate>
         <Field label="Or counteroffer (EGP)" error={counterError} hint="The customer must accept your price before you are assigned.">
@@ -50,6 +57,31 @@ function ActiveJobActions({ order, customer }) {
   const cancel = useCommand(api.courierCancelJob);
   const pickedUp = delivery.status === DELIVERY_STATUS.PICKED_UP;
   const ready = order.status === ORDER_STATUS.READY;
+  const watch = useRef(null);
+  const lastShared = useRef(0);
+  const [sharing, setSharing] = useState(false);
+  const [locationError, setLocationError] = useState(null);
+  useEffect(() => () => {
+    if (watch.current !== null) navigator.geolocation?.clearWatch(watch.current);
+  }, []);
+  const toggleSharing = () => {
+    if (watch.current !== null) {
+      navigator.geolocation.clearWatch(watch.current);
+      watch.current = null; setSharing(false);
+      return;
+    }
+    if (!navigator.geolocation) return setLocationError('Location sharing is unavailable in this browser.');
+    setLocationError(null);
+    watch.current = navigator.geolocation.watchPosition(async ({ coords }) => {
+      if (Date.now() - lastShared.current < 10_000) return;
+      lastShared.current = Date.now();
+      const result = await shareCourierLocation(delivery.id, { lat: coords.latitude, lng: coords.longitude });
+      if (!result.ok) setLocationError(result.error);
+    }, () => setLocationError('Location permission was denied or the position is unavailable.'), {
+      enableHighAccuracy: false, maximumAge: 5000, timeout: 10000,
+    });
+    setSharing(true);
+  };
 
   return (
     <div className="d-grid gap-3">
@@ -59,15 +91,21 @@ function ActiveJobActions({ order, customer }) {
           <CallButton phone={customer.phone} label="Call customer" />
         </div>
         <p className="small mb-0">{delivery.address.directions}</p>
+        {backendEnabled && <>
+          <button type="button" className="btn btn-outline-primary btn-sm mt-3" onClick={toggleSharing}>
+            {sharing ? 'Stop sharing location' : 'Share live location'}
+          </button>
+          {locationError && <div className="mt-2"><ErrorAlert>{locationError}</ErrorAlert></div>}
+        </>}
       </div>
 
       {!pickedUp && (
         <div className="card p-3">
-          <QRDisplay
-            title="Your pickup QR"
-            token={delivery.pickupToken}
-            hint={ready ? 'Show this code to outlet staff.' : 'Wait until the outlet marks this order Ready.'}
-          />
+          {backendEnabled
+            ? <HandoffCodeDisplay orderId={order.id} stage="courier_pickup" title="Your pickup QR"
+              hint={ready ? 'Show this code to outlet staff.' : 'Wait until the outlet marks this order Ready.'} />
+            : <QRDisplay title="Your pickup QR" token={delivery.pickupToken}
+              hint={ready ? 'Show this code to outlet staff.' : 'Wait until the outlet marks this order Ready.'} />}
           {!delivery.feePaid && <p className="small text-warning-emphasis mt-2 mb-0" role="status">Waiting for the customer to pay the delivery fee.</p>}
           <button type="button" className="btn btn-outline-danger btn-sm mt-3" disabled={cancel.pending} onClick={() => cancel.run(order.id)}>Cancel this job</button>
           {cancel.error && <div className="mt-2"><ErrorAlert>{cancel.error}</ErrorAlert></div>}
@@ -79,7 +117,7 @@ function ActiveJobActions({ order, customer }) {
           <QRScanner
             title="Scan the customer’s delivery QR"
             onScan={(token) => api.scanDeliveryCode(order.id, token)}
-            testTokens={[delivery.deliveryToken, delivery.pickupToken]}
+            testTokens={backendEnabled ? [] : [delivery.deliveryToken, delivery.pickupToken]}
             successText="Delivery confirmed. Your earnings are in your wallet."
           />
         </div>

@@ -13,6 +13,7 @@ import {
   summarizeLines,
 } from '../../domain/orders';
 import * as api from '../../store/api';
+import { backendEnabled } from '../../store/mode';
 import { useAppState, useCurrentUser } from '../../store/store';
 
 function QueueTicket({ order, now, position }) {
@@ -202,7 +203,7 @@ function MenuTab({ outlet }) {
 function HandoffTab({ outlet }) {
   const { orders } = useAppState();
   const ready = orders.filter((o) => o.outletId === outlet.id && o.status === ORDER_STATUS.READY && o.source === 'app');
-  const tokens = ready.flatMap((o) => (hasAssignedCourier(o)
+  const tokens = backendEnabled ? [] : ready.flatMap((o) => (hasAssignedCourier(o)
     ? [o.delivery.pickupToken, o.delivery.deliveryToken]
     : [`PU-${o.id.replace('ord-', '')}`]));
 

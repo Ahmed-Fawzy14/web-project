@@ -149,6 +149,11 @@ async function decideWithdrawal(client, admin, id, decision, body, clock) {
       [id, reference, now, admin.id]);
   }
   const { rows: [updated] } = await client.query('SELECT * FROM withdrawals WHERE id=$1', [id]);
+  await client.query(
+    `INSERT INTO admin_action_audit(actor_id,action,target_id,details,actor_role,reason,outcome)
+     VALUES($1,'decide_withdrawal',$2,$3,'admin',$4,$5)`,
+    [admin.id, id, JSON.stringify({ before: 'requested', after: updated.state, reference: updated.reference }),
+      updated.reason ?? 'External transfer recorded', decision]);
   return updated;
 }
 

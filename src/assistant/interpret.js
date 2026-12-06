@@ -1,4 +1,4 @@
-import { orderNumber } from '../domain/format';
+import { orderNumber } from '../domain/format.js';
 import {
   defaultChoices,
   editLock,
@@ -10,7 +10,7 @@ import {
   ordersAhead,
   outletWaitMinutes,
   resolveLine,
-} from '../domain/orders';
+} from '../domain/orders.js';
 
 /**
  * Simulated AI agent: a deterministic, rule-based stand-in for the LLM in
@@ -51,6 +51,7 @@ const PATTERNS = {
   fee: /\b(fee|commission|bid|counteroffer)\b|رسوم|عموله/,
   qr: /\bqr\b|كود/,
   wallet: /\bwallet|withdraw|محفظه/,
+  browse: /\b(browse|menu|outlets|what do you sell)\b|المنيو|القائمه|المطاعم/,
 };
 
 const GENERIC_COFFEE = /(?:^|\s)(?:(\d+|a|an|one|two|three|واحد|اتنين|تلاته)\s+)?(coffee|coffees|قهوه)(?=\s|$)/;
@@ -61,7 +62,7 @@ function findMentions(message, outlets) {
   const aliases = new Map();
   outlets.forEach((outlet) => {
     outlet.menu.forEach((item) => {
-      item.aliases.forEach((alias) => {
+      (item.aliases ?? [item.name]).forEach((alias) => {
         const key = normalize(alias);
         aliases.set(key, [...(aliases.get(key) ?? []), { outlet, item }]);
       });
@@ -81,7 +82,7 @@ function findMentions(message, outlets) {
 }
 
 const namedOutlets = (message, outlets) =>
-  outlets.filter((outlet) => outlet.aliases.some((alias) => ` ${message} `.includes(` ${normalize(alias)} `)));
+  outlets.filter((outlet) => (outlet.aliases ?? [outlet.name]).some((alias) => ` ${message} `.includes(` ${normalize(alias)} `)));
 
 function chosenOptions(item, message) {
   const choices = defaultChoices(item);
@@ -114,7 +115,7 @@ function interpretOrder(message, arabic, state) {
         text: text(arabic, `Which coffee from ${named[0].name}? Options: ${drinks}.`, `تحب انهي قهوة من ${named[0].name}؟ الاختيارات: ${drinks}.`),
       };
     }
-    const places = outlets.filter((o) => o.open && o.menu.some((i) => i.aliases.some((a) => /espresso|latte/.test(a)))).map((o) => `${o.code} (${o.name})`).join(', ');
+    const places = outlets.filter((o) => o.open && o.menu.some((i) => (i.aliases ?? [i.name]).some((a) => /espresso|latte/i.test(a)))).map((o) => `${o.code} (${o.name})`).join(', ');
     return {
       kind: 'clarify',
       pendingText: message,
@@ -173,6 +174,7 @@ function interpretOrder(message, arabic, state) {
   const lines = rawLines.map((line) => resolveLine(outlet, line));
   return {
     kind: 'draft',
+    intent: 'place_order',
     text: text(arabic, 'Here is your draft order. Nothing is placed until you confirm.', 'ده طلبك المبدئي. مفيش حاجة هتتنفذ غير لما تأكد.'),
     draft: {
       outletId: outlet.id,
@@ -213,6 +215,7 @@ export function interpret(rawMessage, { state, user, pendingText }) {
     }
     return {
       kind: 'confirm_cancel',
+      intent: 'cancel_order',
       orderId: latest.id,
       text: text(arabic, `Cancel order ${orderNumber(latest.id)} and refund it to your original payment method?`, `تحب تلغي الطلب ${orderNumber(latest.id)} وترجع الفلوس لطريقة الدفع الاصلية؟`),
     };
@@ -220,10 +223,11 @@ export function interpret(rawMessage, { state, user, pendingText }) {
 
   if (PATTERNS.status.test(message)) {
     if (!latest) return { kind: 'text', text: text(arabic, 'You have no active order right now.', 'مفيش طلب حالي دلوقتي.') };
-    const ahead = ordersAhead(latest, state.orders).length;
-    const minutes = estimateMinutes(latest, state.orders, state.now);
+    const ahead = latest.ordersAhead ?? ordersAhead(latest, state.orders).length;
+    const minutes = latest.estimateMinutes ?? estimateMinutes(latest, state.orders, state.now);
     return {
       kind: 'text',
+      intent: 'status',
       link: { to: `/orders/${latest.id}`, label: `Open order ${orderNumber(latest.id)}` },
       text: text(arabic, `Order ${orderNumber(latest.id)} is ${latest.status}. ${ahead} ahead of you, about ${minutes} min (estimate).`, `الطلب ${orderNumber(latest.id)} حالته ${latest.status}. قدامك ${ahead} طلبات، حوالي ${minutes} دقيقة (تقديري).`),
     };
@@ -234,11 +238,19 @@ export function interpret(rawMessage, { state, user, pendingText }) {
     const lock = editLock(latest, state.orders);
     return {
       kind: 'text',
+      intent: 'edit_order',
       link: lock.allowed ? { to: `/orders/${latest.id}`, label: 'Edit this order' } : undefined,
       text: lock.allowed
         ? text(arabic, 'You can still edit this order. Open it to review the changes and confirm them.', 'لسه تقدر تعدل الطلب. افتحه وراجع التعديلات وأكدها.')
         : text(arabic, lock.reason, 'التعديل اتقفل للطلب ده.'),
     };
+  }
+
+  if (PATTERNS.browse.test(message)) {
+    const names = state.outlets.filter((outlet) => outlet.open).map((outlet) => outlet.name).join(', ');
+    return { kind: 'text', intent: 'browse', link: { to: '/', label: 'Browse outlets' },
+      text: text(arabic, `Open outlets: ${names}. Open the menu to choose items.`,
+        `المنافذ المفتوحة: ${names}. افتح المنيو واختار طلبك.`) };
   }
 
   const combined = pendingText ? `${pendingText} ${message}` : message;
@@ -248,6 +260,7 @@ export function interpret(rawMessage, { state, user, pendingText }) {
   if (PATTERNS.delivery.test(message)) {
     return {
       kind: 'text',
+      intent: 'delivery_request',
       link: latest ? { to: `/orders/${latest.id}/delivery`, label: 'Arrange delivery' } : undefined,
       text: text(arabic, 'Choose your campus location and offer a fee. A verified student courier can accept it or counteroffer.', 'اختار مكانك في الحرم الجامعي واعرض رسوم التوصيل، والمندوب يقبل او يقدم عرض تاني.'),
     };

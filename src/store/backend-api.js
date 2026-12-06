@@ -4,6 +4,22 @@ import { getState, setState } from './store';
 const root = (import.meta.env.VITE_API_ORIGIN ?? '').replace(/\/$/, '') + '/api';
 const emptyCart = { outletId: null, lines: [] };
 let refreshVersion = 0;
+let eventSource = null;
+let eventAccount = null;
+
+const id = (value) => encodeURIComponent(value);
+const piastres = (egp) => Math.round(Number(egp) * 100);
+const deliveryFor = (orderId) => getState().orders.find((order) => order.id === orderId)?.delivery;
+
+function syncEvents(accountId) {
+  if (eventAccount === accountId) return;
+  eventSource?.close();
+  eventSource = null;
+  eventAccount = accountId;
+  if (!accountId || typeof EventSource === 'undefined') return;
+  eventSource = new EventSource(root + '/events', { withCredentials: true });
+  eventSource.addEventListener('refresh', () => { void refreshWorkspace(); });
+}
 
 /** Send a JSON or multipart request using the browser's authenticated session. */
 async function request(path, method = 'GET', body) {
@@ -16,7 +32,8 @@ async function request(path, method = 'GET', body) {
     });
     const data = response.status === 204 ? {} : await response.json();
     return {
-      ...data, ok: response.ok, status: response.status, code: data.error?.code, error: data.error?.message,
+      ...data, ok: response.ok, status: response.status,
+      code: response.ok ? data.code : data.error?.code, error: data.error?.message,
     };
   } catch {
     return { ok: false, error: 'Could not reach the server. Try again.' };
@@ -24,13 +41,14 @@ async function request(path, method = 'GET', body) {
 }
 
 /** Store only the current server view, retaining the local cart for the same account. */
-function applyWorkspace({ user, users, orders, outlets, transactions, paymentProvider }) {
+function applyWorkspace({ user, users, orders, outlets, transactions, supportCases, notifications, paymentProvider }) {
   const previous = getState();
   const sameAccount = previous.session.userId === (user?.id ?? null);
   const activeRole = sameAccount && user?.roles.includes(previous.session.activeRole)
     ? previous.session.activeRole : user?.roles[0] ?? null;
   setState({
-    ...previous, users, orders, outlets, transactions, now: Date.now(),
+    ...previous, users, orders, outlets, transactions,
+    supportCases: supportCases ?? [], notifications: notifications ?? [], now: Date.now(),
     paymentProvider: paymentProvider ?? previous.paymentProvider,
     session: { userId: user?.id ?? null, activeRole },
     cart: sameAccount ? previous.cart : readSavedCart(user?.id),
@@ -54,6 +72,7 @@ export async function refreshWorkspace() {
   const version = ++refreshVersion;
   const result = await request('/workspace');
   if (version === refreshVersion && result.ok) applyWorkspace(result);
+  if (version === refreshVersion && result.ok) syncEvents(result.user?.id ?? null);
   if (version === refreshVersion && !result.ok && !getState().outlets.length) {
     const previous = getState();
     setState({ ...previous, demo: { ...previous.demo, outletsMode: 'error' } });
@@ -65,6 +84,28 @@ export async function refreshWorkspace() {
 async function write(path, method, data) {
   const result = await request(path, method, data);
   if (result.ok) await refreshWorkspace();
+  return result;
+}
+
+/** Keep one key for a payment attempt so retrying a lost response cannot charge twice. */
+async function paymentWrite(scope, path, data) {
+  const storageKey = `otlobauc.payment.${scope}`;
+  let key;
+  try { key = sessionStorage.getItem(storageKey); } catch { /* Browser storage is optional. */ }
+  key ||= crypto.randomUUID();
+  try { sessionStorage.setItem(storageKey, key); } catch { /* Browser storage is optional. */ }
+  const result = await write(path, 'POST', { ...data, idempotencyKey: key });
+  if (result.payment?.checkoutUrl) {
+    try { sessionStorage.setItem(`otlobauc.payment.checkout.${result.payment.id}`, storageKey); } catch { /* Optional. */ }
+    window.location.assign(result.payment.checkoutUrl);
+    return { ok: false };
+  }
+  if (result.payment?.state === 'pending') {
+    return { ok: false, error: 'Payment is pending. Try again to check its status.' };
+  }
+  if (result.ok || result.payment?.state === 'failed') {
+    try { sessionStorage.removeItem(storageKey); } catch { /* Optional. */ }
+  }
   return result;
 }
 
@@ -169,6 +210,13 @@ export async function hostedCheckoutStatus(id, cancel = false) {
   const result = await (cancel ? request(`${path}/cancel`, 'POST') : request(path));
   if (!result.ok || !['paid', 'failed'].includes(result.payment?.state)) return result;
   try {
+    const storageKey = sessionStorage.getItem(`otlobauc.payment.checkout.${id}`);
+    if (storageKey) {
+      sessionStorage.removeItem(storageKey);
+      sessionStorage.removeItem(`otlobauc.payment.checkout.${id}`);
+    }
+  } catch { /* Browser storage is optional. */ }
+  try {
     const records = JSON.parse(sessionStorage.getItem('otlobauc.checkout') ?? '[]');
     const intent = records.find((record) => record.checkoutId === id && record.accountId === session.userId);
     if (intent) {
@@ -196,6 +244,7 @@ async function logout() {
     refreshVersion += 1;
     const previous = getState();
     applyWorkspace({ user: null, users: [], orders: [], outlets: previous.outlets, transactions: [] });
+    syncEvents(null);
   }
   return result;
 }
@@ -226,7 +275,116 @@ export const backendCommands = {
     `${staffPath()}/menu/${encodeURIComponent(id)}`, 'PATCH', { available },
   ),
   setDemoControl: () => refreshWorkspace(),
+  editOrder: async (orderId, lines, { method, refundDestination }) => {
+    const result = await paymentWrite(`edit.${orderId}`, `/orders/${id(orderId)}/edit`, {
+      lines, paymentMethod: method, refundDestination,
+    });
+    return result.ok ? { ...result, difference: (result.edit?.differencePiastres ?? 0) / 100 } : result;
+  },
+  cancelOrder: (orderId, destination) => write(`/orders/${id(orderId)}/cancel`, 'POST', { refundDestination: destination }),
+  postDelivery: (orderId, address, fee) => write(`/orders/${id(orderId)}/delivery`, 'POST', {
+    buildingId: address.buildingId, floor: address.floor, room: address.room,
+    notes: address.directions ?? '', pin: address.pin, feePiastres: piastres(fee),
+  }),
+  raiseDeliveryFee: (orderId, fee) => write(`/deliveries/${id(deliveryFor(orderId)?.id)}/fee`, 'PATCH', { feePiastres: piastres(fee) }),
+  collectMyself: (orderId) => write(`/deliveries/${id(deliveryFor(orderId)?.id)}/cancel`, 'POST', {
+    scope: 'delivery', reason: 'Customer chose pickup', refundDestination: 'original',
+  }),
+  acceptJob: (orderId) => write(`/deliveries/${id(deliveryFor(orderId)?.id)}/accept`, 'POST', {}),
+  submitCounteroffer: (orderId, amount) => write(`/deliveries/${id(deliveryFor(orderId)?.id)}/counteroffers`, 'POST', {
+    amountPiastres: piastres(amount),
+  }),
+  acceptBid: (orderId, bidId, method = 'card') => paymentWrite(`offer.${bidId}`,
+    `/deliveries/${id(deliveryFor(orderId)?.id)}/offers/${id(bidId)}/accept`,
+    { paymentMethod: method }),
+  declineBid: (orderId, bidId) => write(
+    `/deliveries/${id(deliveryFor(orderId)?.id)}/offers/${id(bidId)}/decline`, 'POST', {}),
+  customerCancelDelivery: (orderId, { scope, destination }) => write(
+    `/deliveries/${id(deliveryFor(orderId)?.id)}/cancel`, 'POST',
+    { scope, reason: 'Customer cancellation', confirmFee: true, refundDestination: destination }),
+  courierCancelJob: (orderId) => write(
+    `/deliveries/${id(deliveryFor(orderId)?.id)}/courier-cancel`, 'POST',
+    { reason: 'Courier cannot complete this job' }),
+  reopenDelivery: (orderId) => {
+    const delivery = deliveryFor(orderId);
+    return backendCommands.postDelivery(orderId, delivery.address, delivery.fee);
+  },
+  rateCourier: (orderId, rating) => write(
+    `/deliveries/${id(deliveryFor(orderId)?.id)}/rating`, 'POST', { rating }),
+  scanAtOutlet: (code) => write(`${staffPath()}/handoffs/scan`, 'POST', { code }),
+  scanDeliveryCode: (orderId, code) => write(
+    `/deliveries/${id(deliveryFor(orderId)?.id)}/dropoff`, 'POST', { code }),
+  requestWithdrawal: async (amount) => {
+    const result = await write('/wallet/withdrawals', 'POST',
+      { amountPiastres: piastres(amount), idempotencyKey: crypto.randomUUID() });
+    return result.ok ? { ...result, amount: Number(amount) } : result;
+  },
+  escalateToHuman: ({ reason, transcript, orderId, idempotencyKey }) => write(
+    '/support/cases', 'POST', { reason, transcript, orderId, idempotencyKey }),
+  resolveSupportCase: (caseId, { outcome, note, refundAmount }) => write(
+    `/admin/support/cases/${id(caseId)}/resolve`, 'POST',
+    { outcome, note, refundAmountPiastres: outcome === 'refund' ? piastres(refundAmount) : 0 }),
+  markNotificationsRead: () => write('/notifications/read', 'POST', {}),
 };
+
+export const getHandoffCode = async (orderId, stage) => {
+  const delivery = deliveryFor(orderId);
+  const path = stage === 'customer_pickup' ? `/orders/${id(orderId)}/pickup-code` :
+    stage === 'courier_pickup' ? `/deliveries/${id(delivery?.id)}/pickup-code` :
+      `/deliveries/${id(delivery?.id)}/dropoff-code`;
+  return request(path);
+};
+
+export async function loadAdminOperations() {
+  const [problems, withdrawals, flags, actions] = await Promise.all([
+    request('/admin/deliveries/problems'), request('/admin/withdrawals'),
+    request('/admin/delivery-flags'), request('/admin/actions'),
+  ]);
+  const failure = [problems, withdrawals, flags, actions].find((result) => !result.ok);
+  if (failure) return failure;
+  return { ok: true, problems: problems.deliveries, withdrawals: withdrawals.withdrawals,
+    flags: flags.flags, actions: actions.actions };
+}
+
+export const backendAssistantInterpret = (text, pendingText, confidence) =>
+  request('/assistant/interpret', 'POST', { text, pendingText: pendingText ?? undefined, confidence });
+export const backendSupportAnswer = (question, orderId) =>
+  request('/support/answer', 'POST', { question, orderId });
+
+export const prepareAssistantOrder = (draft, method) => request('/assistant/proposals', 'POST', {
+  intent: 'place_order', parameters: { outletId: draft.outletId, lines: draft.lines, paymentMethod: method },
+});
+export const prepareAssistantCancel = (orderId, destination) => request('/assistant/proposals', 'POST', {
+  intent: 'cancel_order', parameters: { orderId, refundDestination: destination },
+});
+export const discardAssistantProposal = (proposalId) =>
+  request(`/assistant/proposals/${id(proposalId)}/discard`, 'POST', {});
+
+/** Confirm exactly the proposal shown to the user, then invoke the ordinary domain API. */
+export async function confirmAssistantProposal(proposalId) {
+  const confirmed = await request(`/assistant/proposals/${id(proposalId)}/confirm`, 'POST', {});
+  if (!confirmed.ok) return confirmed;
+  const { path, method, body } = confirmed.command;
+  const result = await write(path, method, body);
+  if (result.payment?.checkoutUrl) {
+    window.location.assign(result.payment.checkoutUrl);
+    return { ok: false };
+  }
+  if (result.payment?.state === 'pending') {
+    return { ok: false, error: 'Payment is pending. Check its status before trying again.' };
+  }
+  return result.order ? { ...result, orderId: result.order.id } : result;
+}
+
+export const resolveDeliveryProblem = (deliveryId, outcome, note) =>
+  write(`/admin/deliveries/${id(deliveryId)}/resolve`, 'POST', { outcome, note });
+export const decideWithdrawal = (withdrawalId, decision, detail) =>
+  write(`/admin/withdrawals/${id(withdrawalId)}/${decision === 'paid' ? 'paid' : 'reject'}`,
+    'POST', decision === 'paid' ? { reference: detail } : { reason: detail });
+export const recordMissedPickup = (deliveryId, note) =>
+  write(`/admin/deliveries/${id(deliveryId)}/missed-pickup`, 'POST', { note });
+export const shareCourierLocation = (deliveryId, point) =>
+  request(`/deliveries/${id(deliveryId)}/location`, 'POST', point);
 
 export const applicationDocument = (id, kind, applicationId) =>
   `${root}/admin/applications/${encodeURIComponent(id)}/${kind}/${encodeURIComponent(applicationId)}/document`;

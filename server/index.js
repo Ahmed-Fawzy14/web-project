@@ -8,10 +8,12 @@ import { recoverPayments, simulatedPayments } from './payments.js';
 import { migrate, realClock } from './platform.js';
 import { seed } from './seed.js';
 import { stripeSandboxPayments } from './stripe-checkout.js';
+import { createSupportAI } from './support-ai.js';
 
 const { DATABASE_URL, PORT = '3001', APP_ORIGIN = 'http://localhost:5173', PAYMENT_WEBHOOK_SECRET,
   SIMULATED_PAYMENT_OUTCOME = 'paid', NODE_ENV, TRUST_PROXY_HOPS, SERVE_FRONTEND, SMTP_URL, SMTP_FROM,
-  PAYMENT_PROVIDER = 'simulated', STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET } = process.env;
+  PAYMENT_PROVIDER = 'simulated', STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET,
+  SUPPORT_AI_API_KEY, SUPPORT_AI_MODEL } = process.env;
 if (!DATABASE_URL) throw new Error('Set DATABASE_URL before running the backend.');
 const db = new pg.Pool({ connectionString: DATABASE_URL, connectionTimeoutMillis: 5000 });
 const log = (value) => console.log(JSON.stringify(value));
@@ -36,6 +38,7 @@ if (['migrate', 'seed'].includes(process.argv[2])) {
   const app = createApp(db, {
     origin: APP_ORIGIN, paymentSecret: PAYMENT_WEBHOOK_SECRET, secureCookies: NODE_ENV === 'production',
     trustProxy: TRUST_PROXY_HOPS ? Number(TRUST_PROXY_HOPS) : false, provider, log,
+    supportAI: createSupportAI({ apiKey: SUPPORT_AI_API_KEY, model: SUPPORT_AI_MODEL }),
     staticDirectory: SERVE_FRONTEND === 'true' ? resolve('dist') : undefined,
   });
   const server = app.listen(Number(PORT), () => log({ event: 'api_ready', port: Number(PORT) }));

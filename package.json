@@ -13,6 +13,7 @@
     "test:api": "node --env-file-if-exists=.env --test server/backend.test.js",
     "test:mine": "node --env-file-if-exists=.env --test --test-concurrency=3 --test-reporter=./tests/s06-s10/reporter.mjs \"tests/s06-s10/*.test.js\"",
     "test:backend-browser": "node --test server/backend-browser.test.js",
+    "test:s11-s15": "node --test tests/s11-s15/smoke.test.js",
     "test:e2e": "npm run build && playwright test && node scripts/write-test-evidence.mjs",
     "test:report": "playwright show-report"
   },
@@ -33,6 +34,7 @@
     "stripe": "23.2.0"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.6.1",
     "@playwright/test": "1.65.1",
     "@vitejs/plugin-react": "6.3.0",
     "vite": "8.3.8"

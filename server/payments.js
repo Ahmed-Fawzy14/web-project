@@ -305,6 +305,9 @@ export function webhookHandler(db, secret) {
 async function checkoutResponse(db, req, res, checkout, created = false) {
   const payment = { id: checkout.id, state: checkout.state, amount: checkout.total / 100 };
   if (checkout.checkoutUrl) payment.checkoutUrl = checkout.checkoutUrl;
+  if (checkout.purpose === 'delivery_fee' || checkout.purpose === 'order_edit') {
+    return res.json({ payment, purpose: checkout.purpose, orderId: checkout.target_order_id });
+  }
   if (checkout.state === 'failed' && created) {
     return res.status(402).json({ payment, error: { code: 'PAYMENT_DECLINED', message: 'Payment was declined. Your cart is still available.' } });
   }

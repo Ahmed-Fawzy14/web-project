@@ -7,6 +7,7 @@ import * as api from '../../store/api';
 import { applicationDocument } from '../../store/backend-api';
 import { backendEnabled } from '../../store/mode';
 import { useAppState } from '../../store/store';
+import AdminOperations from './AdminOperations';
 
 function ApplicationCard({ applicant, kind, now }) {
   const [reason, setReason] = useState('');
@@ -115,6 +116,11 @@ function CaseCard({ supportCase }) {
             </ul>
           </details>
         )}
+        {backendEnabled && supportCase.orderId && !order && (
+          <p className="small mb-2">Order {orderNumber(supportCase.orderId)}
+            {supportCase.orderTotal !== null && ` · Food total ${money(supportCase.orderTotal)}`}
+            {supportCase.orderStatus && ` · ${supportCase.orderStatus}`}</p>
+        )}
 
         {resolved ? (
           <p className="small mb-0"><strong>Resolution:</strong> {supportCase.resolution.note}{supportCase.resolution.amount > 0 && ` (${money(supportCase.resolution.amount)} refunded)`}</p>
@@ -146,7 +152,7 @@ function SupportTab() {
   );
 }
 
-const TABS = [['ids', 'ID review'], ['support', 'Support escalations']];
+const TABS = [['ids', 'ID review'], ['support', 'Support escalations'], ...(backendEnabled ? [['operations', 'Operations']] : [])];
 
 export default function AdminDashboard() {
   const [tab, setTab] = useState('ids');
@@ -160,7 +166,7 @@ export default function AdminDashboard() {
           </li>
         ))}
       </ul>
-      {tab === 'ids' ? <IdReviewTab /> : <SupportTab />}
+      {tab === 'ids' ? <IdReviewTab /> : tab === 'support' ? <SupportTab /> : <AdminOperations />}
     </>
   );
 }

@@ -18,6 +18,13 @@ export function toGeo({ x, y }) {
   return { lat: NORTH_WEST.lat - (y / 100) * SPAN.lat, lng: NORTH_WEST.lng + (x / 100) * SPAN.lng };
 }
 
+export function toSchematic({ lat, lng }) {
+  return {
+    x: Math.max(0, Math.min(100, (lng - NORTH_WEST.lng) / SPAN.lng * 100)),
+    y: Math.max(0, Math.min(100, (NORTH_WEST.lat - lat) / SPAN.lat * 100)),
+  };
+}
+
 /** Great-circle distance in meters. */
 export function distanceMeters(a, b) {
   const rad = (degrees) => (degrees * Math.PI) / 180;

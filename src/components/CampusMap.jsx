@@ -1,6 +1,7 @@
 import { Bike, MapPin, Store } from 'lucide-react';
 import { BUILDINGS } from '../data/campus';
 import { SimulatedBadge } from './ui';
+import { backendEnabled } from '../store/mode';
 
 /**
  * A schematic campus map. Building markers are real buttons, so a pin can be
@@ -50,12 +51,12 @@ export function CampusMap({ pin, onPick, outletPoint, courierPoint, label = 'Sim
           </span>
         )}
         {courierPoint && (
-          <span className="map-marker marker-courier" style={{ left: `${courierPoint.x}%`, top: `${courierPoint.y}%` }} title="Courier demo location">
-            <Bike size={15} aria-label="Courier demo location" />
+          <span className="map-marker marker-courier" style={{ left: `${courierPoint.x}%`, top: `${courierPoint.y}%` }} title="Courier location">
+            <Bike size={15} aria-label="Courier location" />
           </span>
         )}
       </div>
-      <figcaption className="small text-body-secondary mt-1"><SimulatedBadge>Demo data</SimulatedBadge> {label}</figcaption>
+      <figcaption className="small text-body-secondary mt-1">{!backendEnabled && <SimulatedBadge>Demo data</SimulatedBadge>} {label}</figcaption>
     </figure>
   );
 }

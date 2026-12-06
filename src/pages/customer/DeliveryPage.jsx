@@ -5,13 +5,14 @@ import { AddressForm, emptyAddress } from '../../components/AddressForm';
 import { CampusMap } from '../../components/CampusMap';
 import { CallButton, DeliveryBidCard, Reliability } from '../../components/orders';
 import { PaymentPanel, RefundChoice } from '../../components/PaymentPanel';
-import { QRDisplay } from '../../components/QRHandoffPanel';
+import { HandoffCodeDisplay, QRDisplay } from '../../components/QRHandoffPanel';
 import { AsyncButton, ErrorAlert, Field, Modal, PageHeader, RadioCards, StatusBadge, SuccessAlert, useCommand } from '../../components/ui';
 import { getBuilding, MINIMUM_DELIVERY_FEE, suggestDeliveryFee, walkingMinutes } from '../../data/campus';
 import { money, orderNumber } from '../../domain/format';
 import { deliveryBadge, destinationLabel, DELIVERY_STATUS, editLock, ORDER_STATUS } from '../../domain/orders';
 import { feeError, validateAddress } from '../../domain/validation';
 import * as api from '../../store/api';
+import { backendEnabled } from '../../store/mode';
 import { useAppState, useCurrentUser } from '../../store/store';
 import NotFound from '../shared/NotFound';
 
@@ -68,8 +69,11 @@ function OpenRequest({ order, users }) {
   const { delivery } = order;
   const [fee, setFee] = useState('');
   const [feeProblem, setFeeProblem] = useState(null);
+  const [selectedBid, setSelectedBid] = useState(null);
+  const [paymentMethod, setPaymentMethod] = useState('card');
   const raise = useCommand(api.raiseDeliveryFee);
   const respond = useCommand((action, bidId) => action(order.id, bidId));
+  const payBid = useCommand(api.acceptBid);
   const collect = useCommand(api.collectMyself);
   const bids = delivery.bids.filter((b) => b.state === 'pending');
 
@@ -93,12 +97,27 @@ function OpenRequest({ order, users }) {
               bid={bid}
               courier={users.find((u) => u.id === bid.courierId)}
               pending={respond.pending}
-              onAccept={() => respond.run(api.acceptBid, bid.id)}
+              onAccept={() => backendEnabled ? setSelectedBid(bid) : respond.run(api.acceptBid, bid.id)}
               onDecline={() => respond.run(api.declineBid, bid.id)}
             />
           ))}
         </div>
         {respond.error && <div className="mt-3"><ErrorAlert>{respond.error}</ErrorAlert></div>}
+        {backendEnabled && selectedBid && (
+          <div className="card p-3 mt-3">
+            <h3 className="h6">Confirm courier offer</h3>
+            <p className="small">Accepting this offer pays {money(selectedBid.amount)} and assigns the courier when payment succeeds.</p>
+            <PaymentPanel name="bid-payment" method={paymentMethod} onChange={setPaymentMethod} amount={selectedBid.amount} />
+            {payBid.error && <div className="mt-2"><ErrorAlert>{payBid.error}</ErrorAlert></div>}
+            <div className="d-flex gap-2 mt-3">
+              <button type="button" className="btn btn-outline-secondary" onClick={() => setSelectedBid(null)}>Back</button>
+              <AsyncButton pending={payBid.pending} onClick={async () => {
+                const result = await payBid.run(order.id, selectedBid.id, paymentMethod);
+                if (result.ok) setSelectedBid(null);
+              }}>Confirm and pay {money(selectedBid.amount)}</AsyncButton>
+            </div>
+          </div>
+        )}
       </section>
 
       <form className="card p-3" onSubmit={submitRaise} noValidate>
@@ -183,7 +202,9 @@ function ActiveDelivery({ order, outletPoint, users, now, orders }) {
             </div>
             <CallButton phone={courier.phone} label="Call courier" />
           </div>
-          <CampusMap pin={delivery.address.pin} outletPoint={outletPoint} courierPoint={demoCourierPoint(delivery, outletPoint, now)} label="Courier location is demo data." />
+          <CampusMap pin={delivery.address.pin} outletPoint={outletPoint}
+            courierPoint={backendEnabled ? delivery.courierPoint : demoCourierPoint(delivery, outletPoint, now)}
+            label={backendEnabled ? (delivery.locationAt ? 'Latest courier location shared during this delivery.' : 'Waiting for the courier to share a location.') : 'Courier location is demo data.'} />
           <p className="small mb-0"><strong>Deliver to:</strong> {destinationLabel(delivery)}. {delivery.address.directions}</p>
           <p className="small text-body-secondary mb-0">The destination is locked now that a courier is assigned.</p>
         </section>
@@ -202,7 +223,9 @@ function ActiveDelivery({ order, outletPoint, users, now, orders }) {
 
         {pickedUp && (
           <section className="card p-3">
-            <QRDisplay title="Delivery QR" token={delivery.deliveryToken} hint="Show this to your courier when your food arrives." />
+            {backendEnabled
+              ? <HandoffCodeDisplay orderId={order.id} stage="delivery" title="Delivery QR" hint="Show this to your courier when your food arrives." />
+              : <QRDisplay title="Delivery QR" token={delivery.deliveryToken} hint="Show this to your courier when your food arrives." />}
           </section>
         )}
 

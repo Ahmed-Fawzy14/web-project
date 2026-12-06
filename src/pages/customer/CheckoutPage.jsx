@@ -28,6 +28,9 @@ function HostedCheckoutReturn({ id, returned }) {
   }, [id]);
 
   if (result?.order) return <Navigate to={`/orders/${result.order.id}`} replace />;
+  if (result?.payment?.state === 'paid' && result?.orderId) {
+    return <Navigate to={`/orders/${result.orderId}${result.purpose === 'delivery_fee' ? '/delivery' : ''}`} replace />;
+  }
   const failed = result?.payment?.state === 'failed';
   const url = result?.payment?.checkoutUrl;
   const check = async (cancel = false) => {

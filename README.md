@@ -1,6 +1,6 @@
 # OtlobAUC
 
-The Milestone 2 backend for S01–S05 is available in this checkout. For PostgreSQL setup, API mode, endpoint examples, deployment, and verification, see [the backend guide](docs/backend-s01-s05.md). The hosted link and standalone instructions below refer to the Milestone 1 demo.
+The Milestone 2 backend now includes S01–S15. For PostgreSQL setup and the first API features, see [the backend guide](docs/backend-s01-s05.md). For ratings, support, voice actions, live notifications, and release integration, see [S11–S15 integration](docs/backend-s11-s15.md). The hosted link and standalone instructions below refer to the Milestone 1 demo.
 
 A campus food queue and student delivery platform for AUC. This is the Milestone 1 frontend. It covers the customer, courier, restaurant and admin journeys using fictional mock data, with no backend.
 

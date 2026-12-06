@@ -4,6 +4,7 @@ import { EmptyState, LoadingBlock, PageHeader, Stat } from '../../components/ui'
 import { money } from '../../domain/format';
 import { courierActiveJob, DELIVERY_STATUS, walletBalance } from '../../domain/orders';
 import { useAppState, useCurrentUser } from '../../store/store';
+import { backendEnabled } from '../../store/mode';
 import { JobCard } from './JobCard';
 
 export default function CourierJobsPage() {
@@ -24,7 +25,7 @@ export default function CourierJobsPage() {
 
   return (
     <>
-      <PageHeader title="Orders available for pickup" subtitle="Accept the offered fee or send a counteroffer." />
+      <PageHeader title="Orders available for pickup" subtitle={backendEnabled ? 'Send an offer to the customer for confirmation and payment.' : 'Accept the offered fee or send a counteroffer.'} />
       <div className="row g-3 mb-4">
         <div className="col-6 col-md-4"><Stat label="Wallet balance" value={money(walletBalance(transactions, user.id))} /></div>
         <div className="col-6 col-md-4"><Stat label="Completed deliveries" value={user.courierStats?.completed ?? 0} /></div>

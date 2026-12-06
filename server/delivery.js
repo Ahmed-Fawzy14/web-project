@@ -166,7 +166,7 @@ async function recordCancellation(client, { delivery, actorId, actorRole, scope 
 
 /* ---------- views ---------- */
 
-function formatDelivery(d) {
+export function formatDelivery(d) {
   return {
     id: d.id, orderId: d.order_id, customerId: d.customer_id, outletId: d.outlet_id, status: d.status,
     address: {
@@ -300,8 +300,8 @@ purposeHandlers.delivery_fee = async (client, checkout, outcome, { clock }) => {
   );
   await client.query("UPDATE delivery_offers SET state='accepted', updated_at=$2 WHERE id=$1", [offer.id, now]);
   await closeOffers(client, delivery.id, now);
-  await requestNotification(client, { recipientId: offer.courier_id, kind: 'delivery_assigned', message: 'You are assigned to a delivery.', orderId: delivery.order_id, deliveryId: delivery.id, at: now });
-  await requestNotification(client, { recipientId: delivery.customer_id, kind: 'courier_assigned', message: 'A courier is assigned to your delivery.', orderId: delivery.order_id, deliveryId: delivery.id, at: now });
+  await requestNotification(client, { recipientId: offer.courier_id, kind: 'delivery_assigned', message: 'You are assigned to a delivery.', orderId: delivery.order_id, deliveryId: delivery.id, eventKey: `assigned:${delivery.id}`, at: now });
+  await requestNotification(client, { recipientId: delivery.customer_id, kind: 'courier_assigned', message: 'A courier is assigned to your delivery.', orderId: delivery.order_id, deliveryId: delivery.id, eventKey: `assigned:${delivery.id}`, at: now });
 };
 
 async function refundFee(client, delivery, now, reason) {
@@ -473,6 +473,7 @@ export function deliveryRouter(db, services) {
         "SELECT * FROM delivery_offers WHERE delivery_id=$1 AND courier_id=$2 AND state='pending' FOR NO KEY UPDATE", [d.id, req.account.id],
       );
       let saved;
+      if (existing && existing.amount === amount && existing.kind === kind) return existing;
       if (existing) {
         ({ rows: [saved] } = await client.query('UPDATE delivery_offers SET amount=$2, kind=$3, updated_at=$4 WHERE id=$1 RETURNING *', [existing.id, amount, kind, now]));
       } else {
@@ -480,7 +481,7 @@ export function deliveryRouter(db, services) {
           "INSERT INTO delivery_offers(id,delivery_id,courier_id,amount,kind,state,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,'pending',$6,$6) RETURNING *",
           [randomUUID(), d.id, req.account.id, amount, kind, now]));
       }
-      await requestNotification(client, { recipientId: d.customer_id, kind: 'delivery_offer', message: 'A courier responded to your delivery request.', orderId: d.order_id, deliveryId: d.id, at: now });
+      await requestNotification(client, { recipientId: d.customer_id, kind: 'delivery_offer', message: 'A courier responded to your delivery request.', orderId: d.order_id, deliveryId: d.id, eventKey: `offer:${saved.id}:${saved.updated_at.getTime()}`, at: now });
       return saved;
     });
     res.status(201).json({ offer: formatOffer(offer) });
@@ -713,6 +714,10 @@ export function deliveryRouter(db, services) {
         await payCourier(client, { courierId: d.courier_id, fee: d.fee - customerPart, kind: 'dispute_pay', orderId: d.order_id, deliveryId: d.id, at: now });
       }
       await client.query("UPDATE deliveries SET status='resolved', fee_state='settled', resolution=$2, closed_at=$3 WHERE id=$1", [d.id, `${outcome}: ${note}`, now]);
+      await client.query(
+        `INSERT INTO admin_action_audit(actor_id,action,target_id,details,actor_role,reason,outcome)
+         VALUES($1,'resolve_delivery_problem',$2,$3,'admin',$4,$5)`,
+        [req.account.id, d.id, JSON.stringify({ before: d.status, after: 'resolved' }), note, outcome]);
       for (const recipientId of [d.customer_id, d.courier_id]) {
         await requestNotification(client, { recipientId, kind: 'dispute_resolved', message: `An admin resolved the delivery problem (${outcome.replace('_', ' ')}).`, orderId: d.order_id, deliveryId: d.id, at: now });
       }
@@ -817,7 +822,7 @@ export function deliveryRouter(db, services) {
       await consumeCode(client, code, req.account.id, now);
       await client.query("UPDATE deliveries SET status='picked_up', picked_up_at=$2 WHERE id=$1", [d.id, now]);
       await client.query("UPDATE orders SET status='collected', collected_at=$2 WHERE id=$1", [order.id, now]);
-      await requestNotification(client, { recipientId: d.customer_id, kind: 'courier_picked_up', message: 'Your courier picked up your order.', orderId: order.id, deliveryId: d.id, at: now });
+      await requestNotification(client, { recipientId: d.customer_id, kind: 'courier_picked_up', message: 'Your courier picked up your order.', orderId: order.id, deliveryId: d.id, eventKey: `picked-up:${d.id}`, at: now });
       return { stage: code.stage, orderId: order.id, deliveryId: d.id, method: code.method };
     });
     res.json({ handoff: result });
@@ -843,7 +848,7 @@ export function deliveryRouter(db, services) {
       await client.query("UPDATE deliveries SET status='delivered', fee_state='released', delivered_at=$2, closed_at=$2, meeting_until=NULL WHERE id=$1", [d.id, now]);
       await voidCodes(client, d.id);
       const earned = await payCourier(client, { courierId: d.courier_id, fee: d.fee, kind: 'earning', orderId: d.order_id, deliveryId: d.id, at: now });
-      await requestNotification(client, { recipientId: d.customer_id, kind: 'delivered', message: 'Your order was delivered. Enjoy your meal!', orderId: d.order_id, deliveryId: d.id, at: now });
+      await requestNotification(client, { recipientId: d.customer_id, kind: 'delivered', message: 'Your order was delivered. Enjoy your meal!', orderId: d.order_id, deliveryId: d.id, eventKey: `delivered:${d.id}`, at: now });
       return { earnedPiastres: earned, method: code.method };
     });
     res.json(result);

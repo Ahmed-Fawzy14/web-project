@@ -9,7 +9,7 @@ import {
   QueueStatus,
 } from '../../components/orders';
 import { PaymentPanel, RefundChoice } from '../../components/PaymentPanel';
-import { QRDisplay } from '../../components/QRHandoffPanel';
+import { HandoffCodeDisplay, QRDisplay } from '../../components/QRHandoffPanel';
 import { AsyncButton, ErrorAlert, Modal, PageHeader, StatusBadge, SuccessAlert, useCommand } from '../../components/ui';
 import { formatDateTime, money, orderNumber } from '../../domain/format';
 import {
@@ -24,6 +24,7 @@ import {
   roundMoney,
 } from '../../domain/orders';
 import * as api from '../../store/api';
+import { backendEnabled } from '../../store/mode';
 import { useAppState, useCurrentUser } from '../../store/store';
 import NotFound from '../shared/NotFound';
 
@@ -149,7 +150,8 @@ export default function OrderPage() {
   const live = ![ORDER_STATUS.COLLECTED, ORDER_STATUS.CANCELLED].includes(order.status);
   const pickupToken = `PU-${order.id.replace('ord-', '')}`;
   const pickupHandoff = handoffs[pickupToken];
-  const showPickupQr = live && pickupHandoff && !pickupHandoff.usedAt && !hasAssignedCourier(order);
+  const showPickupQr = live && !hasAssignedCourier(order) &&
+    (backendEnabled || (pickupHandoff && !pickupHandoff.usedAt));
   const canRequestDelivery = live && !hasActiveDelivery(order);
 
   const tryOpen = (name) => {
@@ -217,7 +219,9 @@ export default function OrderPage() {
         <div className="col-lg-5 d-grid gap-3 align-content-start">
           {showPickupQr && (
             <section className="card p-3">
-              <QRDisplay title="Pickup QR" token={pickupToken} hint={order.status === ORDER_STATUS.READY ? 'Show this code at the counter.' : 'You can use this code once your order is Ready.'} />
+              {backendEnabled
+                ? <HandoffCodeDisplay orderId={order.id} stage="customer_pickup" title="Pickup QR" hint={order.status === ORDER_STATUS.READY ? 'Show this code at the counter.' : 'You can use this code once your order is Ready.'} />
+                : <QRDisplay title="Pickup QR" token={pickupToken} hint={order.status === ORDER_STATUS.READY ? 'Show this code at the counter.' : 'You can use this code once your order is Ready.'} />}
             </section>
           )}
           <section className="card p-3">

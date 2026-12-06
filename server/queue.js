@@ -4,6 +4,7 @@ import { estimateMinutes, linesTotal, ordersAhead, orderPrepMinutes, outletWaitM
 import { hasRole, requireOutlet, requireRole } from './accounts.js';
 import { readOutlet, snapshotCart } from './catalog.js';
 import { ApiError, transaction } from './platform.js';
+import { requestNotification } from './notify.js';
 
 const orderRows = `SELECT o.*, a.name AS customer_name, c.provider AS payment_provider,
   COALESCE((SELECT jsonb_agg(snapshot ORDER BY line_number)
@@ -81,9 +82,14 @@ export async function readQueueView(db, account) {
   if (!account) return { orders: [], waits, counts };
   const customerId = hasRole(account, 'customer') ? account.id : null;
   const outlets = hasRole(account, 'restaurant') ? account.outletIds : [];
+  const courierId = hasRole(account, 'courier') ? account.id : null;
   const { rows } = await db.query(
-    `${orderRows} WHERE o.customer_id=$1 OR o.outlet_id=ANY($2::text[]) ORDER BY o.created_at DESC`,
-    [customerId, outlets],
+    `${orderRows} WHERE o.customer_id=$1 OR o.outlet_id=ANY($2::text[])
+       OR ($3::text IS NOT NULL AND o.id IN
+         (SELECT order_id FROM deliveries WHERE courier_id=$3 OR
+           (status='open' AND customer_id<>$3)))
+       ORDER BY o.created_at DESC`,
+    [customerId, outlets, courierId],
   );
   const orders = rows.map(formatOrder).map((order) => ({
     ...order, ordersAhead: ordersAhead(order, kitchen).length, estimateMinutes: estimateMinutes(order, kitchen, now),
@@ -106,6 +112,12 @@ async function transitionOrder(db, account, outletId, orderId, action) {
     );
   if (!updated.rowCount) throw new ApiError(409, 'INVALID_TRANSITION', 'The order cannot make this transition.');
   await recordQueueEvent(db, outletId, orderId, action);
+  if (action === 'ready') {
+    const { rows: [order] } = await db.query('SELECT customer_id FROM orders WHERE id=$1', [orderId]);
+    await requestNotification(db, { recipientId: order?.customer_id, kind: 'order_ready',
+      message: 'Your order is ready for pickup.', orderId,
+      eventKey: `order-ready:${orderId}`, at: new Date() });
+  }
   if (action === 'ready') await startNext(db, outletId);
 }
 

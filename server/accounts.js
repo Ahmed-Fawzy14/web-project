@@ -5,6 +5,7 @@ import { Router } from 'express';
 import multer from 'multer';
 import { emailError, MAX_ID_FILE_BYTES, phoneError } from '../src/domain/validation.js';
 import { ApiError, digest, requiredText, transaction } from './platform.js';
+import { requestNotification } from './notify.js';
 
 const scrypt = promisify(deriveKey);
 const dummySalt = '00'.repeat(16);
@@ -222,6 +223,14 @@ async function reviewApplication(client, reviewer, accountId, kind, { decision, 
   if (kind === 'courier' && decision === 'approved') {
     await client.query("INSERT INTO account_roles VALUES ($1,'courier') ON CONFLICT DO NOTHING", [accountId]);
   }
+  await client.query(
+    `INSERT INTO admin_action_audit(actor_id,action,target_id,details,actor_role,reason,outcome)
+     VALUES($1,'review_application',$2,$3,'admin',$4,$5)`,
+    [reviewer.id, submission, JSON.stringify({ accountId, kind, before: 'pending', after: decision }),
+      note ?? 'Identity review', decision]);
+  await requestNotification(client, { recipientId: accountId, kind: 'application_review',
+    message: `Your ${kind} application was ${decision}.${note ? ` Reason: ${note}` : ''}`,
+    eventKey: `application-review:${submission}`, at: new Date() });
 }
 
 /** Build the account API from its database and cookie configuration. */

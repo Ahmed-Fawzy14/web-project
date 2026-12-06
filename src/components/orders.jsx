@@ -236,6 +236,7 @@ export function Reliability({ courier }) {
       <span>{stats.completed} deliveries</span>
       <span>{stats.cancellations} cancelled</span>
       <span>{stats.missedPickups} missed</span>
+      {stats.score !== undefined && <span>{stats.score}% reliability · {stats.sampleCount} outcomes</span>}
     </span>
   );
 }
